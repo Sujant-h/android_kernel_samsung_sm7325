@@ -2229,6 +2229,22 @@ static int fts_ts_resume(struct device *dev)
 		fts_fwupg_func(TSP_BUILT_IN, false);
 		//fts_reset_proc(200);
 	} else {
+		/*
+		 * fts_ts_suspend() took a reference on the shared panel_reset
+		 * regulator for gesture mode. It is only dropped by the
+		 * "display on, early" event (enabled_store "2,0"), which the
+		 * userspace power HAL never sends. The leaked reference keeps
+		 * the LCD reset line high until reboot, so the DSI reset
+		 * sequence (regulator enable/disable) never reaches the panel.
+		 * Drop it here, before the panel supplies, so the panel is
+		 * powered down in order (reset low, then supplies) and the
+		 * next dsi_panel_prepare() gets a real reset pulse. The delay
+		 * mirrors the DT power-off timing (panel_reset post-off 1 ms,
+		 * panel_buck_en2 pre-off 4 ms). If DSI already holds the
+		 * regulator, dropping our reference has no effect on the line.
+		 */
+		fts_ctrl_lcd_reset_regulator(ts_data, false);
+		usleep_range(5000, 5100);
 		fts_ctrl_lcd_regulators(ts_data, false);
 	}
 
