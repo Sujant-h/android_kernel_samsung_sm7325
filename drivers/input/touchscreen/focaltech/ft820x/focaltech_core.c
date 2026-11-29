@@ -805,6 +805,7 @@ static int fts_read_parse_touchdata(struct fts_ts_data *data)
 {
 	int ret = 0;
 	int i = 0;
+	unsigned long seen = 0;
 	u8 pointid = 0;
 	int base = 0;
 	struct ts_event *events = data->events;
@@ -853,6 +854,13 @@ static int fts_read_parse_touchdata(struct fts_ts_data *data)
 			return -EINVAL;
 		}
 
+		if (seen & BIT(pointid)) {
+			FTS_ERROR("duplicate touch ID(%d)", pointid);
+			return -EINVAL;
+		}
+
+		seen |= BIT(pointid);
+
 		data->touch_point++;
 		events[i].x = ((buf[FTS_TOUCH_X_H_POS + base] & 0x0F) << 8) +
 			(buf[FTS_TOUCH_X_L_POS + base] & 0xFF);
@@ -867,6 +875,10 @@ static int fts_read_parse_touchdata(struct fts_ts_data *data)
 		if (EVENT_DOWN(events[i].flag) && (data->point_num == 0)) {
 			FTS_INFO("abnormal touch data from fw");
 			return -EIO;
+		}
+		if (!EVENT_DOWN(events[i].flag) && !EVENT_UP(events[i].flag)) {
+			FTS_ERROR("invalid touch event(%d) for ID(%d)", events[i].flag, pointid);
+			return -EINVAL;
 		}
 	}
 
