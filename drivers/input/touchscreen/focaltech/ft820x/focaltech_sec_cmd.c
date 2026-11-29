@@ -290,9 +290,10 @@ static ssize_t enabled_store(struct device *dev, struct device_attribute *attr,
 
 	if (buff[0] == DISPLAY_STATE_ON || buff[0] == DISPLAY_STATE_DOZE || buff[0] == DISPLAY_STATE_DOZE_SUSPEND) {
 		if (buff[1] == DISPLAY_EVENT_EARLY) {
-			if (ts_data->gesture_mode) {
+			mutex_lock(&ts_data->device_lock);
+			if (ts_data->gesture_mode)
 				fts_ctrl_lcd_reset_regulator(ts_data, false);
-			}
+			mutex_unlock(&ts_data->device_lock);
 		} else if (buff[1] == DISPLAY_EVENT_LATE) {
 			queue_work(ts_data->ts_workqueue, &ts_data->resume_work);
 		}

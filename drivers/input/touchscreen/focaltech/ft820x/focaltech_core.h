@@ -270,6 +270,10 @@ struct fts_ts_data {
 	int point_num;
 	struct regulator *vdd;
 	struct regulator *vcc_i2c;
+	struct regulator *panel_reset;
+	struct regulator *panel_supplies[3];
+	unsigned int panel_supply_refs;
+	bool panel_reset_held;
 #if FTS_PINCTRL_EN
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pins_active;

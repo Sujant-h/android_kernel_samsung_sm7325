@@ -1164,131 +1164,99 @@ static int fts_report_buffer_init(struct fts_ts_data *ts_data)
 
 int fts_ctrl_lcd_reset_regulator(struct fts_ts_data *ts, bool on)
 {
-	static struct regulator *panel_reset;
-	static bool enabled;
-	int ret = 0;
+	int ret;
 
-	if (!ts->pdata->panel_reset)
+	lockdep_assert_held(&ts->device_lock);
+
+	if (!ts->pdata->panel_reset || ts->panel_reset_held == on)
 		return 0;
 
-	FTS_INFO("called! %s, enabled(%d)", on ? "on" : "off", enabled);
+	if (IS_ERR_OR_NULL(ts->panel_reset)) {
+		ts->panel_reset = devm_regulator_get(ts->dev, ts->pdata->panel_reset);
+		if (IS_ERR(ts->panel_reset))
+			return PTR_ERR(ts->panel_reset);
+	}
 
-	if (enabled == on)
+	if (on)
+		ret = regulator_enable(ts->panel_reset);
+	else
+		ret = regulator_disable(ts->panel_reset);
+	if (ret) {
+		FTS_ERROR("panel reset %s failed: %d", on ? "enable" : "disable", ret);
 		return ret;
-
-	if (IS_ERR_OR_NULL(panel_reset)) {
-		panel_reset = devm_regulator_get(ts->dev, ts->pdata->panel_reset);
-		if (IS_ERR_OR_NULL(panel_reset)) {
-			FTS_ERROR("Failed to get panel_reset(%s) regulator", ts->pdata->panel_reset);
-			ret = PTR_ERR(panel_reset);
-			goto error;
-		}
 	}
 
-	FTS_INFO("%s: [BEFORE] reset:%d", on ? "on" : "off", regulator_is_enabled(panel_reset));
-
-	if (on) {
-		ret = regulator_enable(panel_reset);
-		if (ret) {
-			FTS_ERROR("Failed to enable panel_reset: %d", ret);
-			goto out;
-		}
-	} else {
-		regulator_disable(panel_reset);
-	}
-
-	enabled = on;
-
-out:
-	FTS_INFO("%s: [AFTER] reset:%d", on ? "on" : "off", regulator_is_enabled(panel_reset));
-
-error:
-	return ret;
-
+	ts->panel_reset_held = on;
+	return 0;
 }
 
-int fts_ctrl_lcd_regulators(struct fts_ts_data *ts, bool on)
+static int fts_release_panel_supplies(struct fts_ts_data *ts, unsigned int refs)
 {
-	static struct regulator *panel_buck_en;
-	static struct regulator *panel_buck_en2;
-	static struct regulator *panel_ldo_en;
-	static bool enabled;
-	int ret = 0;
+	int i;
+	int ret;
 
-	if (!ts->pdata->panel_buck_en || !ts->pdata->panel_buck_en2 || !ts->pdata->panel_ldo_en)
-		return 0;
+	for (i = ARRAY_SIZE(ts->panel_supplies) - 1; i >= 0; i--) {
+		if (!(refs & BIT(i)))
+			continue;
 
-	FTS_INFO("called! %s, enabled(%d)", on ? "on" : "off", enabled);
-
-	if (enabled == on)
-		return ret;
-
-	if (IS_ERR_OR_NULL(panel_buck_en)) {
-		panel_buck_en = devm_regulator_get(ts->dev, ts->pdata->panel_buck_en);
-		if (IS_ERR_OR_NULL(panel_buck_en)) {
-			FTS_ERROR("Failed to get panel_buck_en(%s) regulator", ts->pdata->panel_buck_en);
-			ret = PTR_ERR(panel_buck_en);
-			goto error;
-		}
-	}
-
-	if (IS_ERR_OR_NULL(panel_buck_en2)) {
-		panel_buck_en2 = devm_regulator_get(ts->dev, ts->pdata->panel_buck_en2);
-		if (IS_ERR_OR_NULL(panel_buck_en2)) {
-			FTS_ERROR("Failed to get panel_buck_en2(%s) regulator", ts->pdata->panel_buck_en2);
-			ret = PTR_ERR(panel_buck_en2);
-			goto error;
-		}
-	}
-
-	if (IS_ERR_OR_NULL(panel_ldo_en)) {
-		panel_ldo_en = devm_regulator_get(ts->dev, ts->pdata->panel_ldo_en);
-		if (IS_ERR_OR_NULL(panel_ldo_en)) {
-			FTS_ERROR("Failed to get panel_ldo_en(%s) regulator", ts->pdata->panel_ldo_en);
-			ret = PTR_ERR(panel_ldo_en);
-			goto error;
-		}
-	}
-
-	FTS_INFO("%s: [BEFORE] lcd_pwr1:%d,lcd_pwr2:%d,lcd_ldo:%d", on ? "on" : "off",
-			regulator_is_enabled(panel_buck_en),
-			regulator_is_enabled(panel_buck_en2),
-			regulator_is_enabled(panel_ldo_en));
-
-	if (on) {
-		ret = regulator_enable(panel_ldo_en);
+		ret = regulator_disable(ts->panel_supplies[i]);
 		if (ret) {
-			FTS_ERROR("Failed to enable panel_ldo_en: %d", ret);
-			goto out;
+			FTS_ERROR("panel supply %d disable failed: %d", i, ret);
+			return ret;
 		}
-		ret = regulator_enable(panel_buck_en2);
-		if (ret) {
-			FTS_ERROR("Failed to enable panel_buck_en2: %d", ret);
-			goto out;
-		}
-		ret = regulator_enable(panel_buck_en);
-		if (ret) {
-			FTS_ERROR("Failed to enable panel_buck_en: %d", ret);
-			goto out;
-		}
-	} else {
-		regulator_disable(panel_buck_en);
-		regulator_disable(panel_buck_en2);
-		regulator_disable(panel_ldo_en);
+		ts->panel_supply_refs &= ~BIT(i);
 	}
 
-	enabled = on;
-
-out:
-	FTS_INFO("%s: [AFTER] lcd_pwr1:%d,lcd_pwr2:%d,lcd_ldo:%d", on ? "on" : "off",
-			regulator_is_enabled(panel_buck_en),
-			regulator_is_enabled(panel_buck_en2),
-			regulator_is_enabled(panel_ldo_en));
-
-error:
-	return ret;
+	return 0;
 }
 
+static int fts_ctrl_lcd_regulators(struct fts_ts_data *ts, bool on)
+{
+	/* Power-on order. Release references in reverse order. */
+	const char * const names[] = {
+		ts->pdata->panel_ldo_en,
+		ts->pdata->panel_buck_en2,
+		ts->pdata->panel_buck_en,
+	};
+	unsigned int acquired = 0;
+	int i;
+	int ret;
+
+	lockdep_assert_held(&ts->device_lock);
+
+	if (!on)
+		return fts_release_panel_supplies(ts, ts->panel_supply_refs);
+
+	if (!names[0] || !names[1] || !names[2])
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		if (ts->panel_supply_refs & BIT(i))
+			continue;
+
+		if (IS_ERR_OR_NULL(ts->panel_supplies[i])) {
+			ts->panel_supplies[i] = devm_regulator_get(ts->dev, names[i]);
+			if (IS_ERR(ts->panel_supplies[i])) {
+				ret = PTR_ERR(ts->panel_supplies[i]);
+				goto rollback;
+			}
+		}
+
+		ret = regulator_enable(ts->panel_supplies[i]);
+		if (ret)
+			goto rollback;
+
+		ts->panel_supply_refs |= BIT(i);
+		acquired |= BIT(i);
+	}
+
+	return 0;
+
+rollback:
+	FTS_ERROR("panel supply %s enable failed: %d", names[i], ret);
+	fts_release_panel_supplies(ts, acquired);
+	return ret;
+}
 
 #if FTS_PINCTRL_EN
 static int fts_pinctrl_init(struct fts_ts_data *ts)
@@ -2183,8 +2151,12 @@ int fts_ts_suspend(struct device *dev)
 	}
 
 	if (ts_data->gesture_mode) {
-		fts_ctrl_lcd_reset_regulator(ts_data, true);
-		fts_ctrl_lcd_regulators(ts_data, true);
+		ret = fts_ctrl_lcd_reset_regulator(ts_data, true);
+		if (ret)
+			FTS_ERROR("could not acquire gesture panel reset: %d", ret);
+		ret = fts_ctrl_lcd_regulators(ts_data, true);
+		if (ret)
+			FTS_ERROR("could not acquire gesture panel supplies: %d", ret);
 		fts_gesture_suspend(ts_data);
 	} else {
 		FTS_INFO("make TP enter into sleep mode");
@@ -2226,6 +2198,7 @@ static int fts_ts_resume(struct device *dev)
 	struct fts_ts_data *ts_data = fts_data;
 	ktime_t start_time = ktime_get();
 	s64 time_diff_ms;
+	int ret;
 
 	mutex_lock(&ts_data->device_lock);
 	FTS_FUNC_ENTER();
@@ -2265,9 +2238,13 @@ static int fts_ts_resume(struct device *dev)
 		 * panel_buck_en2 pre-off 4 ms). If DSI already holds the
 		 * regulator, dropping our reference has no effect on the line.
 		 */
-		fts_ctrl_lcd_reset_regulator(ts_data, false);
-		usleep_range(5000, 5100);
-		fts_ctrl_lcd_regulators(ts_data, false);
+		ret = fts_ctrl_lcd_reset_regulator(ts_data, false);
+		if (ret) {
+			FTS_ERROR("leaving gesture panel supplies held: %d", ret);
+		} else {
+			usleep_range(5000, 5100);
+			fts_ctrl_lcd_regulators(ts_data, false);
+		}
 	}
 
 	fts_wait_tp_to_valid();
