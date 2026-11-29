@@ -772,16 +772,17 @@ static int fts_read_touchdata(struct fts_ts_data *data)
 
 	ret = fts_read(buf, 1, buf + 1, data->pnt_buf_size - 1);
 
-	if (((0xEF == buf[2]) && (0xEF == buf[3]) && (0xEF == buf[4]))
-			|| ((ret < 0) && (0xEF == buf[1]))) {
+	if (ret < 0) {
+		FTS_ERROR("touch data read failed, ret:%d", ret);
+		return ret;
+	}
+
+	if ((buf[2] == 0xEF) && (buf[3] == 0xEF) && (buf[4] == 0xEF)) {
 		fts_release_all_finger();
 		/* check if need recovery fw */
 		fts_fw_recovery();
 		data->fw_is_running = true;
 		return 1;
-	} else if (ret < 0) {
-		FTS_ERROR("touch data(%x) abnormal,ret:%d", buf[1], ret);
-		return -EIO;
 	}
 
 	if (data->gesture_mode) {

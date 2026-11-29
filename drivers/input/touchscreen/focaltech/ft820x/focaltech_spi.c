@@ -304,7 +304,6 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
 	for (i = 0; i < SPI_RETRY_NUMBER; i++) {
 		ret = fts_spi_transfer(txbuf, rxbuf, txlen);
 		if ((0 == ret) && ((rxbuf[3] & 0xA0) == 0)) {
-			memcpy(data, &rxbuf[dp], datalen);
 			/* crc check */
 			if (ctrl & DATA_CRC_EN) {
 				ret = rdata_check(&rxbuf[dp], txlen - dp);
@@ -315,6 +314,7 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
 					continue;
 				}
 			}
+			memcpy(data, &rxbuf[dp], datalen);
 			break;
 		} else {
 			FTS_DEBUG("data read(addr:%x) status:%x,retry:%d,ret:%d",
