@@ -288,6 +288,8 @@ static ssize_t enabled_store(struct device *dev, struct device_attribute *attr,
 
 	FTS_INFO("%d %d", buff[0], buff[1]);
 
+	/* Serialize display events across cancellation and the suspend transition. */
+	mutex_lock(&ts_data->display_lock);
 	if (buff[0] == DISPLAY_STATE_ON || buff[0] == DISPLAY_STATE_DOZE || buff[0] == DISPLAY_STATE_DOZE_SUSPEND) {
 		if (buff[1] == DISPLAY_EVENT_EARLY) {
 			mutex_lock(&ts_data->device_lock);
@@ -295,17 +297,21 @@ static ssize_t enabled_store(struct device *dev, struct device_attribute *attr,
 				fts_ctrl_lcd_reset_regulator(ts_data, false);
 			mutex_unlock(&ts_data->device_lock);
 		} else if (buff[1] == DISPLAY_EVENT_LATE) {
-			queue_work(ts_data->ts_workqueue, &ts_data->resume_work);
+			mutex_lock(&ts_data->device_lock);
+			if (ts_data->suspended && !ts_data->resume_attempts)
+				queue_delayed_work(ts_data->ts_workqueue, &ts_data->resume_work, 0);
+			mutex_unlock(&ts_data->device_lock);
 		}
 	} else if (buff[0] == DISPLAY_STATE_OFF) {
 		if (buff[1] == DISPLAY_EVENT_EARLY) {
-			cancel_work_sync(&ts_data->resume_work);
-			fts_ts_suspend(ts_data->dev);
+			cancel_delayed_work_sync(&ts_data->resume_work);
+			fts_ts_suspend(ts_data);
 		} else if (buff[1] == DISPLAY_EVENT_LATE) {
 			/* do nothing */
 		}
 	}
 
+	mutex_unlock(&ts_data->display_lock);
 	return count;
 }
 

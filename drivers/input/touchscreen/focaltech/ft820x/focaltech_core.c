@@ -46,6 +46,8 @@
 #define FTS_DRIVER_PEN_NAME                 "focaltech_ts,pen"
 #define INTERVAL_READ_REG                   200  /* unit:ms */
 #define TIMEOUT_READ_REG                    1000 /* unit:ms */
+#define FTS_RESUME_MAX_ATTEMPTS              3
+#define FTS_RESUME_RETRY_MS                  200
 #if FTS_POWER_SOURCE_CUST_EN
 #define FTS_VTG_MIN_UV                      2800000
 #define FTS_VTG_MAX_UV                      3300000
@@ -61,7 +63,7 @@ struct fts_ts_data *fts_data;
 /*****************************************************************************
  * Static function prototypes
  *****************************************************************************/
-static int fts_ts_resume(struct device *dev);
+static int fts_ts_resume(struct fts_ts_data *ts_data);
 
 int fts_check_cid(struct fts_ts_data *ts_data, u8 id_h)
 {
@@ -101,7 +103,7 @@ int fts_wait_tp_to_valid(void)
 	FTS_FUNC_ENTER();
 	do {
 		ret = fts_read_reg(FTS_REG_CHIP_ID, &idh);
-		if ((idh == chip_idh) || (fts_check_cid(ts_data, idh) == 0)) {
+		if (!ret && ((idh == chip_idh) || (fts_check_cid(ts_data, idh) == 0))) {
 			FTS_INFO("TP Ready,Device ID:0x%02x", idh);
 			return 0;
 		} else
@@ -1258,6 +1260,24 @@ rollback:
 	return ret;
 }
 
+static int fts_release_gesture_panel(struct fts_ts_data *ts_data)
+{
+	int ret;
+
+	if (!ts_data->panel_reset_held && !ts_data->panel_supply_refs)
+		return 0;
+
+	/* K1: drop reset before the rails, using the DT power-off delay. */
+	ret = fts_ctrl_lcd_reset_regulator(ts_data, false);
+	if (ret)
+		return ret;
+
+	if (ts_data->panel_supply_refs)
+		usleep_range(5000, 5100);
+
+	return fts_ctrl_lcd_regulators(ts_data, false);
+}
+
 #if FTS_PINCTRL_EN
 static int fts_pinctrl_init(struct fts_ts_data *ts)
 {
@@ -1764,10 +1784,26 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
 
 static void fts_resume_work(struct work_struct *work)
 {
-	struct fts_ts_data *ts_data = container_of(work, struct fts_ts_data,
-			resume_work);
+	struct fts_ts_data *ts_data = container_of(to_delayed_work(work),
+			struct fts_ts_data, resume_work);
+	int ret;
 
-	fts_ts_resume(ts_data->dev);
+	mutex_lock(&ts_data->device_lock);
+	if (!ts_data->suspended ||
+	    ts_data->resume_attempts >= FTS_RESUME_MAX_ATTEMPTS)
+		goto out;
+
+	ts_data->resume_attempts++;
+	ret = fts_ts_resume(ts_data);
+	if (ret) {
+		FTS_ERROR("Resume attempt %u/%u failed: %d",
+			  ts_data->resume_attempts, FTS_RESUME_MAX_ATTEMPTS, ret);
+		if (ts_data->resume_attempts < FTS_RESUME_MAX_ATTEMPTS)
+			queue_delayed_work(ts_data->ts_workqueue, &ts_data->resume_work,
+					   msecs_to_jiffies(FTS_RESUME_RETRY_MS));
+	}
+out:
+	mutex_unlock(&ts_data->device_lock);
 }
 
 static void fts_print_info(struct fts_ts_data *ts)
@@ -1882,12 +1918,13 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 		ret = -ENOMEM;
 		goto err_parse_dt;
 	}
-	INIT_WORK(&ts_data->resume_work, fts_resume_work);
+	INIT_DELAYED_WORK(&ts_data->resume_work, fts_resume_work);
 	INIT_DELAYED_WORK(&ts_data->print_info_work, fts_print_info_work);
 
 	mutex_init(&ts_data->report_mutex);
 	mutex_init(&ts_data->bus_lock);
 	mutex_init(&ts_data->device_lock);
+	mutex_init(&ts_data->display_lock);
 	mutex_init(&ts_data->irq_lock);
 
 	/* Init communication interface */
@@ -2018,7 +2055,10 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	return 0;
 
 err_cmd_init:
-	cancel_work_sync(&ts_data->resume_work);
+	cancel_delayed_work_sync(&ts_data->resume_work);
+	mutex_lock(&ts_data->device_lock);
+	fts_release_gesture_panel(ts_data);
+	mutex_unlock(&ts_data->device_lock);
 	cancel_delayed_work_sync(&ts_data->print_info_work);
 	fts_irq_disable();
 	free_irq(ts_data->irq, ts_data);
@@ -2048,6 +2088,7 @@ err_bus_init:
 	destroy_workqueue(ts_data->ts_workqueue);
 	mutex_destroy(&ts_data->report_mutex);
 	mutex_destroy(&ts_data->bus_lock);
+	mutex_destroy(&ts_data->display_lock);
 	mutex_destroy(&ts_data->device_lock);
 	mutex_destroy(&ts_data->irq_lock);
 err_parse_dt:
@@ -2059,9 +2100,12 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 {
 	FTS_FUNC_ENTER();
 
-	disable_irq(ts_data->irq);
 	fts_sec_cmd_exit(ts_data);
-	cancel_work_sync(&ts_data->resume_work);
+	cancel_delayed_work_sync(&ts_data->resume_work);
+	mutex_lock(&ts_data->device_lock);
+	fts_release_gesture_panel(ts_data);
+	mutex_unlock(&ts_data->device_lock);
+	disable_irq(ts_data->irq);
 	cancel_delayed_work_sync(&ts_data->print_info_work);
 
 #if IS_ENABLED(CONFIG_VBUS_NOTIFIER)
@@ -2116,6 +2160,7 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 #endif
 	mutex_destroy(&ts_data->report_mutex);
 	mutex_destroy(&ts_data->bus_lock);
+	mutex_destroy(&ts_data->display_lock);
 	mutex_destroy(&ts_data->device_lock);
 	mutex_destroy(&ts_data->irq_lock);
 
@@ -2125,15 +2170,17 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 	return 0;
 }
 
-int fts_ts_suspend(struct device *dev)
+int fts_ts_suspend(struct fts_ts_data *ts_data)
 {
 	int ret = 0;
-	struct fts_ts_data *ts_data = fts_data;
+	bool resume_attempted;
 
 	mutex_lock(&ts_data->device_lock);
 	FTS_INFO("Enter. gesture_mode=0x%x, prox_power_off=%d", ts_data->gesture_mode, ts_data->prox_power_off);
 
-	if (ts_data->suspended) {
+	resume_attempted = ts_data->resume_attempts != 0;
+	ts_data->resume_attempts = 0;
+	if (ts_data->suspended && !resume_attempted) {
 		FTS_INFO("Already in suspend state");
 		mutex_unlock(&ts_data->device_lock);
 		return 0;
@@ -2149,19 +2196,24 @@ int fts_ts_suspend(struct device *dev)
 	fts_esdcheck_suspend();
 #endif
 
-	if (ts_data->prox_power_off == 1 && ts_data->aot_enable) {
+	if (!ts_data->suspended && ts_data->prox_power_off == 1 && ts_data->aot_enable) {
 		ts_data->gesture_mode = false;
 		FTS_INFO("disable aot when prox_power_off");
 	}
 
-	if (ts_data->gesture_mode) {
+	if (!ts_data->suspended)
+		ts_data->gesture_suspended = ts_data->gesture_mode;
+
+	if (ts_data->gesture_suspended) {
 		ret = fts_ctrl_lcd_reset_regulator(ts_data, true);
 		if (ret)
 			FTS_ERROR("could not acquire gesture panel reset: %d", ret);
 		ret = fts_ctrl_lcd_regulators(ts_data, true);
 		if (ret)
 			FTS_ERROR("could not acquire gesture panel supplies: %d", ret);
-		fts_gesture_suspend(ts_data);
+		/* A failed resume leaves gesture mode and IRQ wake armed. */
+		if (!ts_data->suspended)
+			fts_gesture_suspend(ts_data);
 	} else {
 		FTS_INFO("make TP enter into sleep mode");
 		ret = fts_write_reg(FTS_REG_POWER_MODE, FTS_REG_POWER_MODE_SLEEP);
@@ -2197,24 +2249,18 @@ int fts_ts_suspend(struct device *dev)
 	return 0;
 }
 
-static int fts_ts_resume(struct device *dev)
+static int fts_ts_resume(struct fts_ts_data *ts_data)
 {
-	struct fts_ts_data *ts_data = fts_data;
 	ktime_t start_time = ktime_get();
 	s64 time_diff_ms;
 	int ret;
 
-	mutex_lock(&ts_data->device_lock);
+	lockdep_assert_held(&ts_data->device_lock);
 	FTS_FUNC_ENTER();
-	if (!ts_data->suspended) {
-		FTS_DEBUG("Already in awake state");
-		mutex_unlock(&ts_data->device_lock);
-		return 0;
-	}
 
 	fts_release_all_finger();
 
-	if (!ts_data->gesture_mode) {
+	if (!ts_data->gesture_suspended) {
 #if FTS_PINCTRL_EN
 		fts_pinctrl_select_normal(ts_data);
 #endif
@@ -2228,38 +2274,23 @@ static int fts_ts_resume(struct device *dev)
 		fts_fwupg_func(TSP_BUILT_IN, false);
 		//fts_reset_proc(200);
 	} else {
-		/*
-		 * fts_ts_suspend() took a reference on the shared panel_reset
-		 * regulator for gesture mode. It is only dropped by the
-		 * "display on, early" event (enabled_store "2,0"), which the
-		 * userspace power HAL never sends. The leaked reference keeps
-		 * the LCD reset line high until reboot, so the DSI reset
-		 * sequence (regulator enable/disable) never reaches the panel.
-		 * Drop it here, before the panel supplies, so the panel is
-		 * powered down in order (reset low, then supplies) and the
-		 * next dsi_panel_prepare() gets a real reset pulse. The delay
-		 * mirrors the DT power-off timing (panel_reset post-off 1 ms,
-		 * panel_buck_en2 pre-off 4 ms). If DSI already holds the
-		 * regulator, dropping our reference has no effect on the line.
-		 */
-		ret = fts_ctrl_lcd_reset_regulator(ts_data, false);
-		if (ret) {
-			FTS_ERROR("leaving gesture panel supplies held: %d", ret);
-		} else {
-			usleep_range(5000, 5100);
-			fts_ctrl_lcd_regulators(ts_data, false);
-		}
+		ret = fts_release_gesture_panel(ts_data);
+		if (ret)
+			return ret;
 	}
 
-	fts_wait_tp_to_valid();
+	ret = fts_wait_tp_to_valid();
+	if (ret)
+		return ret;
 	fts_ex_mode_recovery(ts_data);
 
 #if FTS_ESDCHECK_EN
 	fts_esdcheck_resume();
 #endif
 
-	if (ts_data->gesture_mode) {
+	if (ts_data->gesture_suspended) {
 		fts_gesture_resume(ts_data);
+		ts_data->gesture_suspended = false;
 	}
 
 	if (ts_data->aot_enable)
@@ -2275,7 +2306,6 @@ static int fts_ts_resume(struct device *dev)
 
 	time_diff_ms = ktime_ms_delta(ktime_get(), start_time);
 	FTS_INFO("Exit(%d). spent %lldms", __LINE__, time_diff_ms);
-	mutex_unlock(&ts_data->device_lock);
 	return 0;
 }
 

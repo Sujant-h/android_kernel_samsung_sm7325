@@ -218,13 +218,16 @@ struct fts_ts_data {
 	struct work_struct fwupg_work;
 	struct delayed_work esdcheck_work;
 	struct delayed_work prc_work;
-	struct work_struct resume_work;
+	struct delayed_work resume_work;
+	unsigned int resume_attempts;
+	bool gesture_suspended;
 	struct ftxxxx_proc proc;
 	struct fts_fw_ver ic_fw_ver;
 	struct fts_fw_ver bin_fw_ver;
 	struct mutex report_mutex;
 	struct mutex bus_lock;
 	struct mutex device_lock;
+	struct mutex display_lock;
 	struct mutex irq_lock;
 	unsigned long intr_jiffies;
 	int irq;
@@ -324,7 +327,7 @@ int fts_bus_init(struct fts_ts_data *ts_data);
 int fts_bus_exit(struct fts_ts_data *ts_data);
 int fts_spi_transfer_direct(u8 *writebuf, u32 writelen, u8 *readbuf, u32 readlen);
 
-int fts_ts_suspend(struct device *dev);
+int fts_ts_suspend(struct fts_ts_data *ts_data);
 int fts_ctrl_lcd_reset_regulator(struct fts_ts_data *ts, bool on);
 
 /* Gesture functions */
