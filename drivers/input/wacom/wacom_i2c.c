@@ -1441,10 +1441,11 @@ static int wacom_event_handler(struct wacom_i2c *wac_i2c)
 	bool debug = true;
 	char buff[COM_COORD_NUM + 1] = { 0, };
 
-	ret = wacom_i2c_recv(wac_i2c, buff, COM_COORD_NUM + 1);
-	if (ret < 0) {
-		input_err(true, &wac_i2c->client->dev, "%s: read failed\n", __func__);
-		return ret;
+	ret = wacom_i2c_recv(wac_i2c, buff, sizeof(buff));
+	if (ret != sizeof(buff)) {
+		input_err(true, &wac_i2c->client->dev, "%s: packet read failed: %d\n",
+				__func__, ret);
+		return ret < 0 ? ret : -EIO;
 	}
 
 	pack_id = buff[0] & 0x0F;
