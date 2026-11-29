@@ -1871,6 +1871,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 			memcpy(ts_data->pdata, ts_data->dev->platform_data, pdata_size);
 		} else {
 			FTS_ERROR("platform_data is null");
+			ret = -EINVAL;
 			goto err_parse_dt;
 		}
 	}
@@ -1878,7 +1879,11 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	ts_data->ts_workqueue = create_singlethread_workqueue("fts_wq");
 	if (!ts_data->ts_workqueue) {
 		FTS_ERROR("create fts workqueue fail");
+		ret = -ENOMEM;
+		goto err_parse_dt;
 	}
+	INIT_WORK(&ts_data->resume_work, fts_resume_work);
+	INIT_DELAYED_WORK(&ts_data->print_info_work, fts_print_info_work);
 
 	mutex_init(&ts_data->report_mutex);
 	mutex_init(&ts_data->bus_lock);
@@ -1930,7 +1935,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	ret = fts_get_ic_information(ts_data);
 	if (ret) {
 		FTS_ERROR("not focal IC, unregister driver");
-		goto err_irq_req;
+		goto err_fwupg_init;
 	}
 
 #if !IS_ENABLED(CONFIG_SAMSUNG_PRODUCT_SHIP)
@@ -1982,6 +1987,13 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 		goto err_fwupg_init;
 	}
 
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+	init_completion(&ts_data->pm_completion);
+	complete_all(&ts_data->pm_completion);
+	ts_data->pm_suspend = false;
+	fts_wakeup_source_init(ts_data);
+#endif
+
 	ret = fts_irq_registration(ts_data);
 	if (ret) {
 		FTS_ERROR("request irq failed");
@@ -2000,28 +2012,20 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 				VBUS_NOTIFY_DEV_CHARGER);
 #endif
 
-	if (ts_data->ts_workqueue) {
-		INIT_WORK(&ts_data->resume_work, fts_resume_work);
-	}
-
-#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
-	init_completion(&ts_data->pm_completion);
-	complete_all(&ts_data->pm_completion);
-	ts_data->pm_suspend = false;
-	fts_wakeup_source_init(ts_data);
-#endif
-
-	INIT_DELAYED_WORK(&ts_data->print_info_work, fts_print_info_work);
 	schedule_delayed_work(&ts_data->print_info_work, msecs_to_jiffies(15000));
 
 	FTS_FUNC_EXIT();
 	return 0;
 
-	//fts_wakeup_source_unregister(ts_data);
 err_cmd_init:
+	cancel_work_sync(&ts_data->resume_work);
+	cancel_delayed_work_sync(&ts_data->print_info_work);
 	fts_irq_disable();
 	free_irq(ts_data->irq, ts_data);
 err_irq_req:
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+	fts_wakeup_source_unregister(ts_data);
+#endif
 err_fwupg_init:
 #if FTS_POWER_SOURCE_CUST_EN
 err_power_init:
@@ -2039,9 +2043,9 @@ err_power_init:
 err_gpio_config:
 err_report_buffer:
 err_input_init:
-	if (ts_data->ts_workqueue)
-		destroy_workqueue(ts_data->ts_workqueue);
+	fts_bus_exit(ts_data);
 err_bus_init:
+	destroy_workqueue(ts_data->ts_workqueue);
 	mutex_destroy(&ts_data->report_mutex);
 	mutex_destroy(&ts_data->bus_lock);
 	mutex_destroy(&ts_data->device_lock);
@@ -2056,6 +2060,8 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 	FTS_FUNC_ENTER();
 
 	disable_irq(ts_data->irq);
+	fts_sec_cmd_exit(ts_data);
+	cancel_work_sync(&ts_data->resume_work);
 	cancel_delayed_work_sync(&ts_data->print_info_work);
 
 #if IS_ENABLED(CONFIG_VBUS_NOTIFIER)
@@ -2066,8 +2072,6 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 #if FTS_POINT_REPORT_CHECK_EN
 	fts_point_report_check_exit(ts_data);
 #endif
-
-	fts_sec_cmd_exit(ts_data);
 
 #if !IS_ENABLED(CONFIG_SAMSUNG_PRODUCT_SHIP)
 	fts_release_apk_debug_channel(ts_data);
