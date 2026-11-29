@@ -809,7 +809,6 @@ static int fts_read_parse_touchdata(struct fts_ts_data *data)
 	struct ts_event *events = data->events;
 	int max_touch_num = data->pdata->max_touch_number;
 	u8 *buf = data->point_buf;
-	unsigned long palm_temp = data->palm_flag;
 
 	ret = fts_read_touchdata(data);
 	if (ret) {
@@ -862,17 +861,7 @@ static int fts_read_parse_touchdata(struct fts_ts_data *data)
 		events[i].id = buf[FTS_TOUCH_ID_POS + base] >> 4;
 		events[i].area = buf[FTS_TOUCH_AREA_POS + base];
 		events[i].palm = (buf[FTS_TOUCH_EVENT_POS + base] >> 4) & 0x01;
-		if (events[i].palm)
-			data->palm_flag |= BIT(events[i].id);
-		else
-			data->palm_flag &= ~BIT(events[i].id);
 		events[i].area_minor = buf[FTS_TOUCH_PRE_POS + base];
-		//events[i].p =  buf[FTS_TOUCH_PRE_POS + base];
-
-		if (palm_temp != data->palm_flag) {
-			FTS_INFO("tID:%d palm changed to %d", events[i].id, events[i].palm);
-			palm_temp = data->palm_flag;
-		}
 
 		if (EVENT_DOWN(events[i].flag) && (data->point_num == 0)) {
 			FTS_INFO("abnormal touch data from fw");
@@ -886,6 +875,25 @@ static int fts_read_parse_touchdata(struct fts_ts_data *data)
 	}
 
 	return 0;
+}
+
+/* Apply the validated frame with report_mutex held. */
+static void fts_update_palm_flags(struct fts_ts_data *data)
+{
+	int i;
+
+	for (i = 0; i < data->touch_point; i++) {
+		const struct ts_event *event = &data->events[i];
+		unsigned long mask = BIT(event->id);
+
+		if (!!(data->palm_flag & mask) != event->palm)
+			FTS_INFO("tID:%d palm changed to %d", event->id, event->palm);
+
+		if (event->palm)
+			data->palm_flag |= mask;
+		else
+			data->palm_flag &= ~mask;
+	}
 }
 
 static void fts_irq_read_report(void)
@@ -904,6 +912,7 @@ static void fts_irq_read_report(void)
 	ret = fts_read_parse_touchdata(ts_data);
 	if (ret == 0) {
 		mutex_lock(&ts_data->report_mutex);
+		fts_update_palm_flags(ts_data);
 #if FTS_MT_PROTOCOL_B_EN
 		fts_input_report_b(ts_data);
 #else
