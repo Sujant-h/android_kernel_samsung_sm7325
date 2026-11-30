@@ -16,6 +16,12 @@
 #include "himax_inspection.h"
 #include "himax_modular.h"
 
+#define HIMAX_RESUME_MAX_ATTEMPTS 3
+#define HIMAX_RESUME_RETRY_MS 200
+
+static void himax_resume_work(struct work_struct *work);
+static int himax_ctrl_lcd_regulators(struct himax_ts_data *ts, bool on);
+
 #define TOUCH_PRINT_INFO_DWORK_TIME 30000 /* 30 secs */
 
 #ifdef HX_SMART_WAKEUP
@@ -2550,13 +2556,17 @@ void himax_ts_work(struct himax_ts_data *ts)
 	int ts_status = HX_TS_NORMAL_END;
 	int ts_path = 0;
 	int ret = 0;
+	int mode = atomic_read(&ts->suspend_mode);
 
-	if (atomic_read(&ts->suspend_mode) == HIMAX_STATE_POWER_OFF) {
+	if (mode == HIMAX_STATE_RESUMING)
+		return;
+
+	if (mode == HIMAX_STATE_POWER_OFF) {
 		input_err(true, ts->dev, "%s: POWER_OFF & not handled\n", __func__);
 		return;
 	}
 
-	if (atomic_read(&ts->suspend_mode) == HIMAX_STATE_LPM) {
+	if (mode == HIMAX_STATE_LPM) {
 		__pm_wakeup_event(ts->ts_SMWP_wake_lock, TS_WAKE_LOCK_TIMEOUT);
 
 		/* waiting for blsp block resuming, if not occurs spi error */
@@ -2999,6 +3009,9 @@ int himax_chip_common_init(void)
 
 	mutex_init(&ts->irq_lock);
 	mutex_init(&ts->device_lock);
+	mutex_init(&ts->transition_lock);
+	INIT_DELAYED_WORK(&ts->resume_work, himax_resume_work);
+	INIT_DELAYED_WORK(&ts->work_print_info, himax_print_info_work);
 	ts->initialized = true;
 
 #ifdef HX_SMART_WAKEUP
@@ -3059,7 +3072,6 @@ int himax_chip_common_init(void)
 	himax_update_register(&ts->work_update.work);
 #endif
 
-	INIT_DELAYED_WORK(&ts->work_print_info, himax_print_info_work);
 	INIT_DELAYED_WORK(&ts->work_read_info, himax_read_info_work);
 	schedule_work(&ts->work_read_info.work);
 
@@ -3081,6 +3093,7 @@ err_report_data_init_failed:
 	wakeup_source_trash(ts->ts_SMWP_wake_lock);
 #endif
 #endif
+	mutex_destroy(&ts->transition_lock);
 	mutex_destroy(&ts->device_lock);
 	mutex_destroy(&ts->irq_lock);
 err_input_register_device_failed:
@@ -3129,6 +3142,17 @@ void himax_chip_common_deinit(void)
 {
 	struct himax_ts_data *ts = private_ts;
 
+#ifdef SEC_FACTORY_MODE
+	sec_touch_sysfs_remove(ts);
+#endif
+	himax_common_proc_deinit();
+	cancel_delayed_work_sync(&ts->resume_work);
+
+	mutex_lock(&ts->device_lock);
+	if (!himax_ctrl_lcd_reset_regulator(ts, false))
+		himax_ctrl_lcd_regulators(ts, false);
+	mutex_unlock(&ts->device_lock);
+
 	himax_ts_unregister_interrupt();
 
 	cancel_delayed_work_sync(&ts->work_read_info);
@@ -3138,13 +3162,7 @@ void himax_chip_common_deinit(void)
 	himax_debug_remove();
 #endif
 
-	himax_common_proc_deinit();
 	himax_report_data_deinit();
-
-#ifdef SEC_FACTORY_MODE
-	sec_touch_sysfs_remove(ts);
-	sec_cmd_exit(&ts->sec, SEC_CLASS_DEVT_TSP);
-#endif
 
 #ifdef HX_SMART_WAKEUP
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 110))
@@ -3169,6 +3187,7 @@ void himax_chip_common_deinit(void)
 	if (himax_mcu_cmd_struct_free)
 		himax_mcu_cmd_struct_free();
 
+	mutex_destroy(&ts->transition_lock);
 	mutex_destroy(&ts->device_lock);
 	mutex_destroy(&ts->irq_lock);
 
@@ -3183,7 +3202,8 @@ void himax_chip_common_deinit(void)
 	kfree(ts->pdata);
 	ts->pdata = NULL;
 	kfree(ts);
-	ts = NULL;
+	private_ts = NULL;
+	g_hx_chip_inited = false;
 	probe_fail_flag = 0;
 
 	KI("%s: Common section deinited!\n", __func__);
@@ -3315,12 +3335,25 @@ rollback:
 
 int himax_chip_common_suspend(struct himax_ts_data *ts)
 {
+	bool resume_attempted;
+
+	mutex_lock(&ts->transition_lock);
+	cancel_delayed_work_sync(&ts->resume_work);
+
 	mutex_lock(&ts->device_lock);
+	resume_attempted = ts->resume_attempts != 0;
+	ts->resume_attempts = 0;
 
 	input_info(true, ts->dev, "%s %s: START lp:%d cover:%d\n",
 			HIMAX_LOG_TAG, __func__, ts->SMWP_enable, ts->cover_closed);
 
 	if (ts->suspended) {
+		if (resume_attempted) {
+			if (atomic_read(&ts->suspend_mode) == HIMAX_STATE_POWER_OFF)
+				goto power_off;
+			if (!himax_ctrl_lcd_regulators(ts, true))
+				himax_ctrl_lcd_reset_regulator(ts, true);
+		}
 		I("%s: Already suspended. Skipped.\n", __func__);
 		goto END;
 	} else {
@@ -3375,6 +3408,7 @@ int himax_chip_common_suspend(struct himax_ts_data *ts)
 	}
 
 #endif
+power_off:
 	himax_int_enable(0);
 	/*if (g_core_fp.fp_suspend_ic_action != NULL)*/
 		/*g_core_fp.fp_suspend_ic_action();*/
@@ -3410,45 +3444,36 @@ END:
 
 	input_info(true, ts->dev, "%s: END\n", __func__);
 	mutex_unlock(&ts->device_lock);
+	mutex_unlock(&ts->transition_lock);
 
 	return 0;
 }
 
-int himax_chip_common_resume(struct himax_ts_data *ts)
+static int himax_resume_locked(struct himax_ts_data *ts)
 {
+	uint8_t fw_version[DATA_LEN_4];
+	int suspend_mode;
 	bool gesture_suspended;
 	int ret;
 #if defined(HX_ZERO_FLASH) && defined(HX_RESUME_SET_FW)
 	int result = 0;
 #endif
 
-	mutex_lock(&ts->device_lock);
+	lockdep_assert_held(&ts->device_lock);
 
 	input_info(true, ts->dev, "%s %s: START lp:%d cover:%d\n",
 			HIMAX_LOG_TAG, __func__, ts->SMWP_enable, ts->cover_closed);
 
-	if (ts->suspended == false) {
-		I("%s: It had entered resume, skip this step\n", __func__);
-		goto END;
-	}
-
-	gesture_suspended = atomic_read(&ts->suspend_mode) == HIMAX_STATE_LPM;
+	suspend_mode = atomic_read(&ts->suspend_mode);
+	gesture_suspended = suspend_mode == HIMAX_STATE_LPM;
 
 	/* The tablet power HAL only sends display-on late. */
 	ret = himax_ctrl_lcd_reset_regulator(ts, false);
 	if (ret)
-		goto unlock;
+		return ret;
 	ret = himax_ctrl_lcd_regulators(ts, false);
 	if (ret)
-		goto unlock;
-
-	if (ts->gesture_irq_wake) {
-		ret = disable_irq_wake(ts->hx_irq);
-		if (ret)
-			E("%s: disable IRQ wake failed: %d\n", __func__, ret);
-		else
-			ts->gesture_irq_wake = false;
-	}
+		return ret;
 
 #ifdef HX_ESD_RECOVERY
 	/* continuous N times record, not total N times. */
@@ -3466,12 +3491,13 @@ int himax_chip_common_resume(struct himax_ts_data *ts)
 	if (!gesture_suspended) {
 		ret = himax_pinctrl_configure(ts, true);
 		if (ret)
-			goto unlock;
+			return ret;
 	}
 
-	ts->suspended = false;
-	atomic_set(&ts->suspend_mode, HIMAX_STATE_POWER_ON);
-
+	/* SPI transfers are blocked in POWER_OFF. Keep the logical suspend
+	 * state until an existing, read-only firmware register responds.
+	 */
+	atomic_set(&ts->suspend_mode, HIMAX_STATE_RESUMING);
 #if defined(HX_RST_PIN_FUNC) && defined(HX_RESUME_HW_RESET)
 	if (g_core_fp.fp_ic_reset != NULL)
 		g_core_fp.fp_ic_reset(false, false);
@@ -3486,7 +3512,8 @@ int himax_chip_common_resume(struct himax_ts_data *ts)
 			result = g_core_fp.fp_0f_operation_dirly();
 			if (result) {
 				E("Something is wrong! Skip Update with zero flash!\n");
-				goto ESCAPE_0F_UPDATE;
+				atomic_set(&ts->suspend_mode, suspend_mode);
+				return -EIO;
 			}
 		}
 		if (g_core_fp.fp_reload_disable != NULL)
@@ -3497,6 +3524,25 @@ int himax_chip_common_resume(struct himax_ts_data *ts)
 	}
 #endif
 #endif
+
+	ret = g_core_fp.fp_register_read(pfw_op->addr_fw_ver_addr,
+				       sizeof(fw_version), fw_version, 0);
+	if (ret != NO_ERR ||
+	    !memchr_inv(fw_version, 0, sizeof(fw_version)) ||
+	    !memchr_inv(fw_version, 0xff, sizeof(fw_version))) {
+		atomic_set(&ts->suspend_mode, suspend_mode);
+		return -EIO;
+	}
+
+	if (ts->gesture_irq_wake) {
+		ret = disable_irq_wake(ts->hx_irq);
+		if (ret)
+			E("%s: disable IRQ wake failed: %d\n", __func__, ret);
+		else
+			ts->gesture_irq_wake = false;
+	}
+
+	ts->suspended = false;
 
 	if (ts->aot_enabled)
 		ts->SMWP_enable = 1;
@@ -3513,13 +3559,10 @@ int himax_chip_common_resume(struct himax_ts_data *ts)
 #endif
 	himax_report_all_leave_event(ts);
 
-	if (g_core_fp.fp_sense_on != NULL)
+	if (g_core_fp.fp_resume_ic_action)
 		g_core_fp.fp_resume_ic_action();
+	atomic_set(&ts->suspend_mode, HIMAX_STATE_POWER_ON);
 	himax_int_enable(1);
-#if defined(HX_ZERO_FLASH) && defined(HX_RESUME_SET_FW)
-ESCAPE_0F_UPDATE:
-#endif
-END:
 	if (ts->in_self_test == 1)
 		ts->suspend_resume_done = 1;
 
@@ -3529,9 +3572,50 @@ END:
 	schedule_work(&ts->work_print_info.work);
 
 	I("%s: END\n", __func__);
-	ret = 0;
-unlock:
+	return 0;
+}
+
+static int himax_resume_attempt(struct himax_ts_data *ts)
+{
+	int ret;
+
+	lockdep_assert_held(&ts->device_lock);
+	if (!ts->suspended || ts->resume_attempts >= HIMAX_RESUME_MAX_ATTEMPTS)
+		return 0;
+
+	ts->resume_attempts++;
+	ret = himax_resume_locked(ts);
+	if (ret) {
+		E("resume attempt %u/%u failed: %d\n", ts->resume_attempts,
+		  HIMAX_RESUME_MAX_ATTEMPTS, ret);
+		if (ts->resume_attempts < HIMAX_RESUME_MAX_ATTEMPTS)
+			schedule_delayed_work(&ts->resume_work,
+					      msecs_to_jiffies(HIMAX_RESUME_RETRY_MS));
+	}
+	return ret;
+}
+
+static void himax_resume_work(struct work_struct *work)
+{
+	struct himax_ts_data *ts = container_of(to_delayed_work(work),
+					       struct himax_ts_data, resume_work);
+
+	mutex_lock(&ts->device_lock);
+	himax_resume_attempt(ts);
 	mutex_unlock(&ts->device_lock);
+}
+
+int himax_chip_common_resume(struct himax_ts_data *ts)
+{
+	int ret = 0;
+
+	mutex_lock(&ts->transition_lock);
+	mutex_lock(&ts->device_lock);
+	if (!ts->resume_attempts)
+		ret = himax_resume_attempt(ts);
+	mutex_unlock(&ts->device_lock);
+	mutex_unlock(&ts->transition_lock);
+
 	return ret;
 }
 

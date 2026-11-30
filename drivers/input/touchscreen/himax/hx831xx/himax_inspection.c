@@ -5569,6 +5569,7 @@ void sec_touch_sysfs_remove(struct himax_ts_data *data)
 	sysfs_remove_link(&data->sec.fac_dev->kobj, "input");
 	sysfs_remove_group(&data->sec.fac_dev->kobj,
 				&sec_touch_factory_attr_group);
+	sec_cmd_exit(&data->sec, SEC_CLASS_DEVT_TSP);
 	I("Now remove raw data buffs\n");
 
 	kfree(g_sec_raw_buff->_rawdata);

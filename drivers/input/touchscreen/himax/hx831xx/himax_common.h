@@ -363,6 +363,9 @@ struct himax_report_data {
 struct himax_ts_data {
 	bool initialized;
 	bool suspended;
+	struct mutex transition_lock;
+	struct delayed_work resume_work;
+	unsigned int resume_attempts;
 	bool gesture_irq_wake;
 	bool panel_reset_held;
 	struct regulator *panel_reset;
@@ -540,6 +543,7 @@ typedef enum {
 	HIMAX_STATE_POWER_ON = 0,
 	HIMAX_STATE_POWER_OFF,
 	HIMAX_STATE_LPM,
+	HIMAX_STATE_RESUMING,
 } TOUCH_POWER_MODE;
 
 

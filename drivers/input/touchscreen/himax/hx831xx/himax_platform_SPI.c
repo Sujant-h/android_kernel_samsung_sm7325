@@ -903,7 +903,8 @@ int himax_ts_unregister_interrupt(void)
 	/* Work functon */
 	if (private_ts->hx_irq && ts->use_irq) {/*INT mode*/
 #ifdef HX_SMART_WAKEUP
-		irq_set_irq_wake(ts->hx_irq, 0);
+		if (ts->gesture_irq_wake)
+			disable_irq_wake(ts->hx_irq);
 #endif
 		free_irq(ts->hx_irq, ts);
 		I("%s: irq disabled at qpio: %d\n", __func__, private_ts->hx_irq);
@@ -1096,8 +1097,12 @@ int himax_chip_common_probe(struct spi_device *spi)
 
 	ts->initialized = false;
 	ret = himax_chip_common_init();
-	if (ret < 0)
+	if (ret < 0) {
+		spi_set_drvdata(spi, NULL);
+		private_ts = NULL;
+		kfree(ts);
 		goto err_alloc_data_failed;
+	}
 
 	ts->pdata->suspend = himax_common_suspend;
 	ts->pdata->resume = himax_common_resume;
@@ -1131,11 +1136,18 @@ int himax_chip_common_remove(struct spi_device *spi)
 {
 	struct himax_ts_data *ts = spi_get_drvdata(spi);
 
+	unregister_reboot_notifier(&ts->reboot_notifier);
+#if IS_ENABLED(CONFIG_USB_TYPEC_MANAGER_NOTIFIER)
+	manager_notifier_unregister(&ts->ccic_nb);
+#elif IS_ENABLED(CONFIG_MUIC_NOTIFIER)
+	muic_notifier_unregister(&ts->muic_nb);
+#endif
+#if IS_ENABLED(CONFIG_VBUS_NOTIFIER)
+	vbus_notifier_unregister(&ts->vbus_nb);
+#endif
 	if (g_hx_chip_inited)
 		himax_chip_common_deinit();
 
-	ts->spi = NULL;
-	/* spin_unlock_irq(&ts->spi_lock); */
 	spi_set_drvdata(spi, NULL);
 	kfree(gBuffer);
 
