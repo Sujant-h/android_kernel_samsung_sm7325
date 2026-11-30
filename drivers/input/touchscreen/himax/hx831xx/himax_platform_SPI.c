@@ -948,8 +948,7 @@ static int himax_common_resume(struct device *dev)
 			return -ECANCELED;
 	}
 #endif
-	himax_chip_common_resume(ts);
-	return 0;
+	return himax_chip_common_resume(ts);
 }
 #endif
 

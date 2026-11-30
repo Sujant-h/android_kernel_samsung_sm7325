@@ -363,6 +363,11 @@ struct himax_report_data {
 struct himax_ts_data {
 	bool initialized;
 	bool suspended;
+	bool gesture_irq_wake;
+	bool panel_reset_held;
+	struct regulator *panel_reset;
+	struct regulator *panel_supplies[4];
+	unsigned int panel_supply_refs;
 	atomic_t suspend_mode;
 	uint8_t x_channel;
 	uint8_t y_channel;
@@ -568,7 +573,6 @@ extern uint32_t g_hx_chip_inited;
 
 int himax_chip_common_suspend(struct himax_ts_data *ts);
 int himax_chip_common_resume(struct himax_ts_data *ts);
-int himax_ctrl_lcd_regulators(struct himax_ts_data *ts, bool on);
 int himax_ctrl_lcd_reset_regulator(struct himax_ts_data *ts, bool on);
 
 struct himax_core_fp;

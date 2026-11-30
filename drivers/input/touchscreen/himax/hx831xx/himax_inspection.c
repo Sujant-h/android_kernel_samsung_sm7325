@@ -5445,11 +5445,15 @@ static ssize_t enabled_store(struct device *dev, struct device_attribute *attr,
 
 	if (buff[0] == DISPLAY_STATE_ON || buff[0] == DISPLAY_STATE_DOZE || buff[0] == DISPLAY_STATE_DOZE_SUSPEND) {
 		if (buff[1] == DISPLAY_EVENT_EARLY) {
-			if (ts->SMWP_enable) {
-				himax_ctrl_lcd_reset_regulator(ts, false);
-			}
+			mutex_lock(&ts->device_lock);
+			ret = himax_ctrl_lcd_reset_regulator(ts, false);
+			mutex_unlock(&ts->device_lock);
+			if (ret)
+				return ret;
 		} else if (buff[1] == DISPLAY_EVENT_LATE) {
-			ts->pdata->resume(ts->dev);
+			ret = ts->pdata->resume(ts->dev);
+			if (ret)
+				return ret;
 		}
 	} else if (buff[0] == DISPLAY_STATE_OFF) {
 		if (buff[1] == DISPLAY_EVENT_EARLY) {

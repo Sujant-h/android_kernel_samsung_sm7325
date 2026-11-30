@@ -3221,166 +3221,95 @@ int himax_pinctrl_configure(struct himax_ts_data *ts, bool active)
 
 int himax_ctrl_lcd_reset_regulator(struct himax_ts_data *ts, bool on)
 {
-	static struct regulator *panel_reset;
+	int ret;
 
-	static bool enabled;
-	int ret = 0;
+	lockdep_assert_held(&ts->device_lock);
 
-	if (!ts->pdata->panel_reset)
+	if (!ts->pdata->panel_reset || ts->panel_reset_held == on)
 		return 0;
 
-	input_info(true, ts->dev, "%s: called! %s, enabled(%d)\n",
-					__func__, on ? "on" : "off", enabled);
+	if (IS_ERR_OR_NULL(ts->panel_reset)) {
+		ts->panel_reset = devm_regulator_get(ts->dev, ts->pdata->panel_reset);
+		if (IS_ERR(ts->panel_reset))
+			return PTR_ERR(ts->panel_reset);
+	}
 
-	if (enabled == on)
+	if (on)
+		ret = regulator_enable(ts->panel_reset);
+	else
+		ret = regulator_disable(ts->panel_reset);
+	if (ret) {
+		E("panel reset %s failed: %d\n", on ? "enable" : "disable", ret);
 		return ret;
-
-	if (IS_ERR_OR_NULL(panel_reset)) {
-		panel_reset = devm_regulator_get(ts->dev, ts->pdata->panel_reset);
-		if (IS_ERR_OR_NULL(panel_reset)) {
-			input_err(true, ts->dev, "%s: Failed to get panel_reset(%s) regulator.\n",
-					__func__, ts->pdata->panel_reset);
-			ret = PTR_ERR(panel_reset);
-			goto error;
-		}
 	}
 
-	input_info(true, ts->dev, "%s: %s: [BEFORE] reset:%d\n",
-			__func__, on ? "on" : "off",
-			regulator_is_enabled(panel_reset));
-
-	if (on) {
-		ret = regulator_enable(panel_reset);
-		if (ret) {
-			input_err(true, ts->dev, "%s: Failed to enable panel_reset: %d\n", __func__, ret);
-			goto out;
-		}
-	} else {
-		regulator_disable(panel_reset);
-	}
-
-	enabled = on;
-
-out:
-	input_info(true, ts->dev, "%s: %s: [AFTER] reset:%d\n",
-			__func__, on ? "on" : "off",
-			regulator_is_enabled(panel_reset));
-
-error:
-	return ret;
-
+	ts->panel_reset_held = on;
+	return 0;
 }
 
-int himax_ctrl_lcd_regulators(struct himax_ts_data *ts, bool on)
+static int himax_release_panel_supplies(struct himax_ts_data *ts, unsigned int refs)
 {
-	static struct regulator *panel_buck_en;
-	static struct regulator *panel_buck_en2;
-	static struct regulator *panel_ldo_en;
-	static struct regulator *panel_bl_en;
+	int i;
+	int ret;
 
-	static bool enabled;
-	int ret = 0;
+	for (i = ARRAY_SIZE(ts->panel_supplies) - 1; i >= 0; i--) {
+		if (!(refs & BIT(i)))
+			continue;
 
-	input_info(true, ts->dev, "%s: called! %s, enabled(%d)\n",
-					__func__, on ? "on" : "off", enabled);
-
-	if (enabled == on)
-		return ret;
-
-	if (ts->pdata->panel_buck_en) {
-		if (IS_ERR_OR_NULL(panel_buck_en)) {
-			panel_buck_en = devm_regulator_get(ts->dev, ts->pdata->panel_buck_en);
-			if (IS_ERR_OR_NULL(panel_buck_en)) {
-				input_err(true, ts->dev, "%s: Failed to get panel_buck_en(%s) regulator.\n",
-						__func__, ts->pdata->panel_buck_en);
-				ret = PTR_ERR(panel_buck_en);
-				goto error;
-			}
+		ret = regulator_disable(ts->panel_supplies[i]);
+		if (ret) {
+			E("panel supply %d disable failed: %d\n", i, ret);
+			return ret;
 		}
+		ts->panel_supply_refs &= ~BIT(i);
 	}
 
-	if (ts->pdata->panel_buck_en2) {
-		if (IS_ERR_OR_NULL(panel_buck_en2)) {
-			panel_buck_en2 = devm_regulator_get(ts->dev, ts->pdata->panel_buck_en2);
-			if (IS_ERR_OR_NULL(panel_buck_en2)) {
-				input_err(true, ts->dev, "%s: Failed to get panel_buck_en2(%s) regulator.\n",
-						__func__, ts->pdata->panel_buck_en2);
-				ret = PTR_ERR(panel_buck_en2);
-				goto error;
+	return 0;
+}
+
+static int himax_ctrl_lcd_regulators(struct himax_ts_data *ts, bool on)
+{
+	/* Power-on order. Release references in reverse order. */
+	const char * const names[] = {
+		ts->pdata->panel_ldo_en,
+		ts->pdata->panel_buck_en2,
+		ts->pdata->panel_buck_en,
+		ts->pdata->panel_bl_en,
+	};
+	unsigned int acquired = 0;
+	int i;
+	int ret;
+
+	lockdep_assert_held(&ts->device_lock);
+
+	if (!on)
+		return himax_release_panel_supplies(ts, ts->panel_supply_refs);
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		if (!names[i] || (ts->panel_supply_refs & BIT(i)))
+			continue;
+
+		if (IS_ERR_OR_NULL(ts->panel_supplies[i])) {
+			ts->panel_supplies[i] = devm_regulator_get(ts->dev, names[i]);
+			if (IS_ERR(ts->panel_supplies[i])) {
+				ret = PTR_ERR(ts->panel_supplies[i]);
+				goto rollback;
 			}
 		}
+
+		ret = regulator_enable(ts->panel_supplies[i]);
+		if (ret)
+			goto rollback;
+
+		ts->panel_supply_refs |= BIT(i);
+		acquired |= BIT(i);
 	}
 
-	if (ts->pdata->panel_bl_en) {
-		if (IS_ERR_OR_NULL(panel_bl_en)) {
-			panel_bl_en = devm_regulator_get(ts->dev, ts->pdata->panel_bl_en);
-			if (IS_ERR_OR_NULL(panel_bl_en)) {
-				input_err(true, ts->dev, "%s: Failed to get panel_bl_en(%s) regulator.\n",
-						__func__, ts->pdata->panel_bl_en);
-				ret = PTR_ERR(panel_bl_en);
-				goto error;
-			}
-		}
-	}
+	return 0;
 
-	if (ts->pdata->panel_ldo_en) {
-		if (IS_ERR_OR_NULL(panel_ldo_en)) {
-			panel_ldo_en = devm_regulator_get(ts->dev, ts->pdata->panel_ldo_en);
-			if (IS_ERR_OR_NULL(panel_ldo_en)) {
-				input_err(true, ts->dev, "%s: Failed to get panel_ldo_en(%s) regulator.\n",
-						__func__, ts->pdata->panel_ldo_en);
-				ret = PTR_ERR(panel_ldo_en);
-				goto error;
-			}
-		}
-	}
-
-	if (on) {
-		if (ts->pdata->panel_ldo_en) {
-			ret = regulator_enable(panel_ldo_en);
-			if (ret) {
-				input_err(true, ts->dev, "%s: Failed to enable panel_ldo_en: %d\n", __func__, ret);
-				goto out;
-			}
-		}
-		if (ts->pdata->panel_buck_en2) {
-			ret = regulator_enable(panel_buck_en2);
-			if (ret) {
-				input_err(true, ts->dev, "%s: Failed to enable panel_buck_en2: %d\n", __func__, ret);
-				goto out;
-			}
-		}
-		if (ts->pdata->panel_buck_en) {
-			ret = regulator_enable(panel_buck_en);
-			if (ret) {
-				input_err(true, ts->dev, "%s: Failed to enable panel_buck_en: %d\n", __func__, ret);
-				goto out;
-			}
-		}
-		if (ts->pdata->panel_bl_en) {
-			ret = regulator_enable(panel_bl_en);
-			if (ret) {
-				input_err(true, ts->dev, "%s: Failed to enable panel_bl_en: %d\n", __func__, ret);
-				goto out;
-			}
-		}
-	} else {
-		if (ts->pdata->panel_buck_en)
-			regulator_disable(panel_buck_en);
-		if (ts->pdata->panel_buck_en2)
-			regulator_disable(panel_buck_en2);
-		if (ts->pdata->panel_ldo_en)
-			regulator_disable(panel_ldo_en);
-		if (ts->pdata->panel_bl_en)
-			regulator_disable(panel_bl_en);
-	}
-
-	enabled = on;
-
-out:
-	input_info(true, ts->dev, "%s: %s done", __func__, on ? "on" : "off");
-
-error:
+rollback:
+	E("panel supply %s enable failed: %d\n", names[i], ret);
+	himax_release_panel_supplies(ts, acquired);
 	return ret;
 }
 
@@ -3425,14 +3354,15 @@ int himax_chip_common_suspend(struct himax_ts_data *ts)
 
 		atomic_set(&ts->suspend_mode, HIMAX_STATE_LPM);
 
-		himax_ctrl_lcd_regulators(ts, true);
-		himax_ctrl_lcd_reset_regulator(ts, true);
+		if (!himax_ctrl_lcd_regulators(ts, true))
+			himax_ctrl_lcd_reset_regulator(ts, true);
 
 		ts->pre_finger_mask = 0;
 		FAKE_POWER_KEY_SEND = false;
 
-		if (device_may_wakeup(&ts->spi->dev))
-			enable_irq_wake(ts->hx_irq);
+		if (device_may_wakeup(&ts->spi->dev) && !ts->gesture_irq_wake &&
+		    !enable_irq_wake(ts->hx_irq))
+			ts->gesture_irq_wake = true;
 
 #ifdef HX_RST_PIN_FUNC
 		if (!gpio_get_value(ts->pdata->gpio_reset)) {
@@ -3486,6 +3416,8 @@ END:
 
 int himax_chip_common_resume(struct himax_ts_data *ts)
 {
+	bool gesture_suspended;
+	int ret;
 #if defined(HX_ZERO_FLASH) && defined(HX_RESUME_SET_FW)
 	int result = 0;
 #endif
@@ -3498,8 +3430,24 @@ int himax_chip_common_resume(struct himax_ts_data *ts)
 	if (ts->suspended == false) {
 		I("%s: It had entered resume, skip this step\n", __func__);
 		goto END;
-	} else {
-		ts->suspended = false;
+	}
+
+	gesture_suspended = atomic_read(&ts->suspend_mode) == HIMAX_STATE_LPM;
+
+	/* The tablet power HAL only sends display-on late. */
+	ret = himax_ctrl_lcd_reset_regulator(ts, false);
+	if (ret)
+		goto unlock;
+	ret = himax_ctrl_lcd_regulators(ts, false);
+	if (ret)
+		goto unlock;
+
+	if (ts->gesture_irq_wake) {
+		ret = disable_irq_wake(ts->hx_irq);
+		if (ret)
+			E("%s: disable IRQ wake failed: %d\n", __func__, ret);
+		else
+			ts->gesture_irq_wake = false;
 	}
 
 #ifdef HX_ESD_RECOVERY
@@ -3515,11 +3463,13 @@ int himax_chip_common_resume(struct himax_ts_data *ts)
 	}
 #endif
 
-	if (ts->SMWP_enable)
-		himax_ctrl_lcd_regulators(ts, false);
-	else 
-		himax_pinctrl_configure(ts, true);
+	if (!gesture_suspended) {
+		ret = himax_pinctrl_configure(ts, true);
+		if (ret)
+			goto unlock;
+	}
 
+	ts->suspended = false;
 	atomic_set(&ts->suspend_mode, HIMAX_STATE_POWER_ON);
 
 #if defined(HX_RST_PIN_FUNC) && defined(HX_RESUME_HW_RESET)
@@ -3529,7 +3479,7 @@ int himax_chip_common_resume(struct himax_ts_data *ts)
 
 #if defined(HX_ZERO_FLASH) && defined(HX_RESUME_SET_FW)
 #ifdef HX_SMART_WAKEUP
-	if (!ts->SMWP_enable) {
+	if (!gesture_suspended) {
 #endif
 		I("It will update fw after resume in zero flash mode!\n");
 		if (g_core_fp.fp_0f_operation_dirly != NULL) {
@@ -3579,7 +3529,9 @@ END:
 	schedule_work(&ts->work_print_info.work);
 
 	I("%s: END\n", __func__);
+	ret = 0;
+unlock:
 	mutex_unlock(&ts->device_lock);
-	return 0;
+	return ret;
 }
 
