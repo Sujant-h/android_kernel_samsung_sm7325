@@ -241,6 +241,9 @@ struct dsi_panel {
 	struct dsi_regulator_info power_info;
 	struct dsi_backlight_config bl_config;
 	struct dsi_panel_reset_config reset_config;
+#if defined(CONFIG_DISPLAY_SAMSUNG)
+	struct mutex reset_lock;
+#endif
 	struct dsi_pinctrl_info pinctrl;
 	struct drm_panel_hdr_properties hdr_props;
 	struct drm_panel_esd_config esd_config;

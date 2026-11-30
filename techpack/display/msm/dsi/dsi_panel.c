@@ -369,86 +369,79 @@ exit:
 /* Reset regulater control when aot_reset_regulator enabled
  * regulator name should be "panel_reset" or "lcd_rst"
  */
+static void dsi_panel_reset_delay(u32 ms)
+{
+	if (ms)
+		usleep_range(ms * 1000, ms * 1000 + 100);
+}
+
+static int dsi_panel_set_reset_ref(struct dsi_vreg *vreg, bool enable)
+{
+	int rc;
+
+	if (vreg->reset_ref_held == enable)
+		return 0;
+
+	rc = enable ? regulator_enable(vreg->vreg) : regulator_disable(vreg->vreg);
+	if (!rc)
+		vreg->reset_ref_held = enable;
+
+	return rc;
+}
+
 static int dsi_panel_reset_regulator(struct dsi_panel *panel, bool enable)
 {
-	int rc = 0;
-	struct dsi_panel_reset_config *r_config = &panel->reset_config;
-	int i;
-	struct dsi_vreg *vreg;
-	u32 pre_on_ms, post_on_ms;
-	u32 pre_off_ms, post_off_ms;
+	struct dsi_panel_reset_config *config = &panel->reset_config;
+	struct dsi_vreg *vreg = NULL;
+	int rc, i;
 
-	/* Find number of "panel-reset" supply-name order among qcom,panel-supply-entries */
 	for (i = 0; i < panel->power_info.count; i++) {
-		if (!strcmp((panel->power_info.vregs + i)->vreg_name, "panel_reset") ||
-				!strcmp((panel->power_info.vregs + i)->vreg_name, "lcd_rst"))
+		struct dsi_vreg *supply = &panel->power_info.vregs[i];
+
+		if (!strcmp(supply->vreg_name, "panel_reset") ||
+		    !strcmp(supply->vreg_name, "lcd_rst")) {
+			vreg = supply;
 			break;
+		}
+	}
+	if (!vreg || IS_ERR_OR_NULL(vreg->vreg)) {
+		DSI_ERR("[%s] missing reset regulator\n", panel->name);
+		return -ENODEV;
 	}
 
-	if (i == panel->power_info.count) {
-		DSI_ERR("Could not find reset regulator name, i:%d\n", i);
-		goto exit;
-	} else {
-		DSI_INFO("name [%s] at %dth(0~%d) enable:%d\n",
-			(panel->power_info.vregs + i)->vreg_name, i, panel->power_info.count - 1, enable);
-	}
-
-	vreg = panel->power_info.vregs + i;
-	if (!vreg) {
-		DSI_ERR("i th vregs is invalid, rc=%d\n", rc);
-		goto exit;
-	}
-
-	if (enable) { /* Enable RESET with sequence*/
-		pre_on_ms = vreg->pre_on_sleep;
-		post_on_ms = vreg->post_on_sleep;
-
-		if (pre_on_ms)
-			usleep_range((pre_on_ms * 1000), (pre_on_ms * 1000) + 10);
-
-		for (i = 0; i < r_config->count; i++) {
-			if (r_config->sequence[i].level) {
-				rc = regulator_enable(vreg->vreg);
-				if (rc) {
-					DSI_ERR("enable failed for %s, rc=%d\n",
-						   vreg->vreg_name, rc);
-				}
-			} else {
-				rc = regulator_disable(vreg->vreg);
-				if (rc) {
-					DSI_ERR("disable failed for %s, rc=%d\n",
-						   vreg->vreg_name, rc);
-				}
-			}
-
-			if (r_config->sequence[i].sleep_ms)
-				usleep_range(r_config->sequence[i].sleep_ms * 1000,
-					(r_config->sequence[i].sleep_ms * 1000) + 100);
+	mutex_lock(&panel->reset_lock);
+	if (!enable) {
+		if (!vreg->reset_ref_held) {
+			rc = 0;
+			goto unlock;
 		}
 
-		if (post_on_ms)
-			usleep_range((post_on_ms * 1000), (post_on_ms * 1000) + 10);
-	} else {
-		/* Disable RESET */
-		pre_off_ms = vreg->pre_off_sleep;
-		post_off_ms = vreg->post_off_sleep;
-		if (pre_off_ms)
-			usleep_range((pre_off_ms * 1000), (pre_off_ms * 1000) + 10);
+		dsi_panel_reset_delay(vreg->pre_off_sleep);
+		rc = dsi_panel_set_reset_ref(vreg, false);
+		if (rc)
+			goto unlock;
 
-		rc = regulator_disable(vreg->vreg);
-		if (rc) {
-			DSI_ERR("disable failed for %s, rc=%d\n",
-				   vreg->vreg_name, rc);
-		}
-
-		if (post_off_ms)
-			usleep_range((post_off_ms * 1000), (post_off_ms * 1000) + 10);
-
-		if (regulator_is_enabled(vreg->vreg))
+		dsi_panel_reset_delay(vreg->post_off_sleep);
+		if (regulator_is_enabled(vreg->vreg) > 0)
 			DSI_INFO("%s is still enabled.\n", vreg->vreg_name);
+		goto unlock;
 	}
 
-exit:
+	dsi_panel_reset_delay(vreg->pre_on_sleep);
+	for (i = 0; i < config->count; i++) {
+		rc = dsi_panel_set_reset_ref(vreg, !!config->sequence[i].level);
+		if (rc) {
+			DSI_ERR("[%s] reset step %d failed: %d\n", panel->name, i, rc);
+			/* Power-off can retry if the failed step left our vote held. */
+			goto unlock;
+		}
+		dsi_panel_reset_delay(config->sequence[i].sleep_ms);
+	}
+	dsi_panel_reset_delay(vreg->post_on_sleep);
+	rc = 0;
+
+unlock:
+	mutex_unlock(&panel->reset_lock);
 	return rc;
 }
 
@@ -631,6 +624,14 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
 	 */
 	if (vdd->aot_reset_regulator) {
 		rc = dsi_panel_reset_regulator(panel, true);
+		if (rc) {
+			int cleanup_rc = dsi_panel_power_off(panel);
+
+			if (cleanup_rc)
+				DSI_ERR("[%s] reset cleanup failed: %d\n",
+					panel->name, cleanup_rc);
+			return rc;
+		}
 	} else if (!vdd->aot_reset_regulator_late)
 #endif
 	rc = dsi_panel_reset(panel);
@@ -671,6 +672,7 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 
 #if defined(CONFIG_DISPLAY_SAMSUNG)
 	struct samsung_display_driver_data *vdd = panel->panel_private;
+	int reset_rc = 0;
 
 	if (!ss_panel_attach_get(vdd)) {
 		LCD_INFO(vdd, "PBA booting, skip to power off panel\n");
@@ -694,16 +696,16 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 		}
 	}
 
-    if (vdd->dtsi_data.samsung_dsi_off_reset_delay)
-        usleep_range(vdd->dtsi_data.samsung_dsi_off_reset_delay,
-                vdd->dtsi_data.samsung_dsi_off_reset_delay);
+	if (vdd->dtsi_data.samsung_dsi_off_reset_delay)
+		usleep_range(vdd->dtsi_data.samsung_dsi_off_reset_delay,
+			     vdd->dtsi_data.samsung_dsi_off_reset_delay);
 
 	/* Reset regulator off when aot_reset_regulator enabled */
 	if (vdd->aot_reset_regulator || vdd->aot_reset_regulator_late) {
-		rc = dsi_panel_reset_regulator(panel, false);
-		if (rc) {
+		reset_rc = dsi_panel_reset_regulator(panel, false);
+		if (reset_rc) {
 			DSI_ERR("[%s] failed to off reset regulator, rc=%d\n",
-				panel->name, rc);
+				panel->name, reset_rc);
 		}
 	} else	/* AOT disable on factory binary. */
 		if (!vdd->aot_enable || vdd->is_factory_mode)
@@ -743,6 +745,8 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 	}
 
 	ss_panel_power_off_post(panel->panel_private);
+	if (reset_rc)
+		return reset_rc;
 #else
 	rc = dsi_pwr_enable_regulator(&panel->power_info, false);
 	if (rc)
@@ -4360,6 +4364,9 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 		goto error;
 
 	mutex_init(&panel->panel_lock);
+#if defined(CONFIG_DISPLAY_SAMSUNG)
+	mutex_init(&panel->reset_lock);
+#endif
 
 	return panel;
 error_vreg_put:
@@ -5327,15 +5334,12 @@ int dsi_panel_prepare(struct dsi_panel *panel)
 	}
 
 #if defined(CONFIG_DISPLAY_SAMSUNG)
-	{
-		struct samsung_display_driver_data *vdd = panel->panel_private;
-
-		/* Call reset_regulator func here
-		 * if aot_reset_regulator_late is true
-		 * not pure aot_reset_regulator
-		 */
-		if (vdd->aot_reset_regulator_late)
-			rc = dsi_panel_reset_regulator(panel, true);
+	if (vdd->aot_reset_regulator_late) {
+		rc = dsi_panel_reset_regulator(panel, true);
+		if (rc) {
+			DSI_ERR("[%s] late reset failed: %d\n", panel->name, rc);
+			goto error;
+		}
 	}
 #endif
 

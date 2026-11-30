@@ -29,6 +29,9 @@ struct dsi_parser_utils;
  * @post_off_sleep:  Sleep, in ms, after disabling the regulator.
  */
 struct dsi_vreg {
+#if defined(CONFIG_DISPLAY_SAMSUNG)
+	bool reset_ref_held;
+#endif
 	struct regulator *vreg;
 	char vreg_name[32];
 	u32 min_voltage;
