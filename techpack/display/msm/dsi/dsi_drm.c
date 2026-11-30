@@ -199,6 +199,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	if (bridge->encoder->crtc->state->active_changed)
 		atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
 
+	c_bridge->enable_failed = true;
+
 	/* By this point mode should have been validated through mode_fixup */
 	rc = dsi_display_set_mode(c_bridge->display,
 			&(c_bridge->dsi_mode), 0x0);
@@ -212,6 +214,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		(DSI_MODE_FLAG_SEAMLESS | DSI_MODE_FLAG_VRR |
 		 DSI_MODE_FLAG_DYN_CLK)) {
 		DSI_DEBUG("[%d] seamless pre-enable\n", c_bridge->id);
+		c_bridge->enable_failed = false;
 		return;
 	}
 
@@ -233,7 +236,10 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		(void)dsi_display_unprepare(c_bridge->display);
 	}
 	SDE_ATRACE_END("dsi_display_enable");
+	if (rc)
+		return;
 
+	c_bridge->enable_failed = false;
 	rc = dsi_display_splash_res_cleanup(c_bridge->display);
 	if (rc)
 		DSI_ERR("Continuous splash pipeline cleanup failed, rc=%d\n",
@@ -257,15 +263,18 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 		DSI_DEBUG("[%d] seamless enable\n", c_bridge->id);
 		return;
 	}
-	display = c_bridge->display;
+	if (c_bridge->enable_failed)
+		return;
 
+	display = c_bridge->display;
 	rc = dsi_display_post_enable(display);
-	if (rc)
+	if (rc) {
 		DSI_ERR("[%d] DSI display post enabled failed, rc=%d\n",
 		       c_bridge->id, rc);
+		return;
+	}
 
-	if (display)
-		display->enabled = true;
+	display->enabled = true;
 
 	if (display && display->drm_conn) {
 		sde_connector_helper_bridge_enable(display->drm_conn);
@@ -286,6 +295,9 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 		DSI_ERR("Invalid params\n");
 		return;
 	}
+	if (c_bridge->enable_failed)
+		return;
+
 	display = c_bridge->display;
 	private_flags =
 		bridge->encoder->crtc->state->adjusted_mode.private_flags;
@@ -316,6 +328,9 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		DSI_ERR("Invalid params\n");
 		return;
 	}
+
+	if (c_bridge->enable_failed)
+		return;
 
 	SDE_ATRACE_BEGIN("dsi_bridge_post_disable");
 	SDE_ATRACE_BEGIN("dsi_display_disable");
