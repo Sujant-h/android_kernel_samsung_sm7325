@@ -221,7 +221,6 @@ EXPORT_SYMBOL(HX_PROC_SEND_FLAG);
 	struct proc_dir_entry *himax_proc_SMWP_file = NULL;
 	#define HIMAX_PROC_GESTURE_FILE "GESTURE"
 	struct proc_dir_entry *himax_proc_GESTURE_file = NULL;
-	uint8_t HX_SMWP_EN;
 #ifdef HX_P_SENSOR
 	#define HIMAX_PROC_PSENSOR_FILE "Psensor"
 	struct proc_dir_entry *himax_proc_psensor_file = NULL;
@@ -484,7 +483,8 @@ static ssize_t himax_SMWP_read(struct file *file, char *buf,
 
 	if (!HX_PROC_SEND_FLAG) {
 		temp_buf = kcalloc(len, sizeof(char), GFP_KERNEL);
-		count = snprintf(temp_buf, PAGE_SIZE, "%d\n", ts->SMWP_enable);
+		count = snprintf(temp_buf, PAGE_SIZE, "%d\n",
+				 READ_ONCE(ts->aot_enabled));
 
 		if (copy_to_user(buf, temp_buf, len))
 			I("%s,here:%d\n", __func__, __LINE__);
@@ -496,6 +496,29 @@ static ssize_t himax_SMWP_read(struct file *file, char *buf,
 	}
 
 	return count;
+}
+
+static void himax_apply_aot_state(struct himax_ts_data *ts)
+{
+	lockdep_assert_held(&ts->device_lock);
+
+	WRITE_ONCE(ts->SMWP_enable, ts->aot_enabled);
+	if (ts->aot_pending) {
+		WRITE_ONCE(ts->gesture_cust_en[0], ts->aot_enabled);
+		ts->aot_pending = false;
+	}
+}
+
+void himax_set_aot(struct himax_ts_data *ts, bool enable)
+{
+	mutex_lock(&ts->device_lock);
+	WRITE_ONCE(ts->aot_enabled, enable);
+	ts->aot_pending = true;
+	if (!ts->suspended) {
+		himax_apply_aot_state(ts);
+		g_core_fp.fp_set_SMWP_enable(ts->SMWP_enable, false);
+	}
+	mutex_unlock(&ts->device_lock);
 }
 
 static ssize_t himax_SMWP_write(struct file *file, const char *buff,
@@ -512,16 +535,11 @@ static ssize_t himax_SMWP_write(struct file *file, const char *buff,
 	if (copy_from_user(buf, buff, len))
 		return -EFAULT;
 
-	if (buf[0] == '0')
-		ts->SMWP_enable = 0;
-	else if (buf[0] == '1')
-		ts->SMWP_enable = 1;
-	else
+	if (!len || (buf[0] != '0' && buf[0] != '1'))
 		return -EINVAL;
 
-	g_core_fp.fp_set_SMWP_enable(ts->SMWP_enable, ts->suspended);
-	HX_SMWP_EN = ts->SMWP_enable;
-	I("%s: SMART_WAKEUP_enable = %d.\n", __func__, HX_SMWP_EN);
+	himax_set_aot(ts, buf[0] == '1');
+	I("%s: requested SMART_WAKEUP = %d.\n", __func__, buf[0] == '1');
 	return len;
 }
 
@@ -1172,7 +1190,7 @@ static int himax_wake_event_parse(struct himax_ts_data *ts, int ts_status)
 
 #endif
 
-	if (!ts->gesture_cust_en[gesture_pos]) {
+	if (!READ_ONCE(ts->gesture_cust_en[gesture_pos])) {
 		I("%s NOT report key [%d] = %d\n", __func__, gesture_pos, gest_key_def[gesture_pos]);
 		g_target_report_data->SMWP_event_chk = 0;
 		ret = 0;
@@ -1541,7 +1559,7 @@ static int himax_ts_work_status(struct himax_ts_data *ts)
 		result = HX_REPORT_COORD_RAWDATA;
 
 #ifdef HX_SMART_WAKEUP
-	if (atomic_read(&ts->suspend_mode) && (!FAKE_POWER_KEY_SEND) && (ts->SMWP_enable) && (!hx_touch_data->diag_cmd))
+	if (atomic_read(&ts->suspend_mode) && (!FAKE_POWER_KEY_SEND) && READ_ONCE(ts->SMWP_enable) && (!hx_touch_data->diag_cmd))
 		result = HX_REPORT_SMWP_EVENT;
 #endif
 	/* I("Now Status is %d\n", result); */
@@ -3544,8 +3562,9 @@ static int himax_resume_locked(struct himax_ts_data *ts)
 
 	ts->suspended = false;
 
-	if (ts->aot_enabled)
-		ts->SMWP_enable = 1;
+#ifdef HX_SMART_WAKEUP
+	himax_apply_aot_state(ts);
+#endif
 	ts->prox_power_off = 0;
 
 #if defined(HX_SMART_WAKEUP) || defined(HX_HIGH_SENSE) || defined(HX_USB_DETECT_GLOBAL)

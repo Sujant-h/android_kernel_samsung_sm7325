@@ -421,6 +421,7 @@ struct himax_ts_data {
 
 	uint8_t glove_enabled;
 	bool aot_enabled;
+	bool aot_pending;
 	int prox_power_off;
 	bool cover_closed;
 
@@ -577,6 +578,9 @@ extern uint32_t g_hx_chip_inited;
 
 int himax_chip_common_suspend(struct himax_ts_data *ts);
 int himax_chip_common_resume(struct himax_ts_data *ts);
+#ifdef HX_SMART_WAKEUP
+void himax_set_aot(struct himax_ts_data *ts, bool enable);
+#endif
 int himax_ctrl_lcd_reset_regulator(struct himax_ts_data *ts, bool on);
 
 struct himax_core_fp;
