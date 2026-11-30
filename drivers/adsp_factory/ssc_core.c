@@ -115,6 +115,10 @@ void ssc_charge_work_func(struct work_struct *work)
 {
 	int32_t msg_buf[2];
 
+	/* The tablet's factory.ssc aborts on the SSC charging-state message. */
+	if (IS_ENABLED(CONFIG_SEC_GTS7FEWIFI_PROJECT))
+		return;
+
 	msg_buf[0] = OPTION_TYPE_SSC_CHARGING_STATE;
 	msg_buf[1] = (int32_t)pdata_ssc_charge->is_charging;
 	pr_info("[FACTORY] %s: msg_buf = %d\n", __func__, msg_buf[1]);
