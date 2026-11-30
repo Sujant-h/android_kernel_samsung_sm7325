@@ -1291,6 +1291,7 @@ static bool himax_mcu_read_event_stack(uint8_t *buf, uint8_t length)
 #else
 	struct timespec t_start, t_end, t_delta;
 #endif
+	int ret;
 	int len = length;
 	int i2c_speed = 0;
 
@@ -1308,9 +1309,9 @@ static bool himax_mcu_read_event_stack(uint8_t *buf, uint8_t length)
 	if (private_ts->debug_log_level & BIT(2))
 		getnstimeofday(&t_start);
 #endif
-	himax_bus_read(pfw_op->addr_event_addr[0], buf, length, HIMAX_I2C_RETRY_TIMES);
+	ret = himax_bus_read(pfw_op->addr_event_addr[0], buf, length, HIMAX_I2C_RETRY_TIMES);
 
-	if (private_ts->debug_log_level & BIT(2)) {
+	if (ret >= 0 && (private_ts->debug_log_level & BIT(2))) {
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0))
 		ktime_get_real_ts64(&t_end);
 #else
@@ -1329,7 +1330,7 @@ static bool himax_mcu_read_event_stack(uint8_t *buf, uint8_t length)
 		return 0;
 	}
 
-	return 1;
+	return ret >= 0;
 }
 
 static void himax_mcu_return_event_stack(void)

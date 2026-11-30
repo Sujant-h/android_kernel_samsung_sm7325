@@ -1329,7 +1329,8 @@ static bool hx83102e_read_event_stack(uint8_t *buf, uint8_t length)
 	if (private_ts->debug_log_level & BIT(2))
 		getnstimeofday(&t_start);
 #endif
-	himax_bus_read(pfw_op->addr_event_addr[0], buf, length, HIMAX_I2C_RETRY_TIMES);
+	if (himax_bus_read(pfw_op->addr_event_addr[0], buf, length, HIMAX_I2C_RETRY_TIMES) < 0)
+		return false;
 
 	if (private_ts->debug_log_level & BIT(2)) {
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0))
@@ -1341,7 +1342,7 @@ static bool hx83102e_read_event_stack(uint8_t *buf, uint8_t length)
 		i2c_speed =	(len * 9 * 1000000 / (int)t_delta.tv_nsec) * 13 / 10;
 		private_ts->bus_speed = (int)i2c_speed;
 		}
-	return 1;
+	return true;
 }
 
 static void himax_hx83102ab_reg_re_init(uint8_t ic_name)
