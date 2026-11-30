@@ -3097,9 +3097,8 @@ int himax_chip_common_init(void)
 	return 0;
 
 #ifdef SEC_FACTORY_MODE
-//	sec_touch_sysfs_remove(ts);
-//	sec_cmd_exit(&ts->sec, SEC_CLASS_DEVT_TSP);
 err_sec_sysfs:
+	himax_common_proc_deinit();
 #endif
 err_creat_proc_file_failed:
 	himax_report_data_deinit();

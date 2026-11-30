@@ -5475,20 +5475,83 @@ static struct attribute_group sec_touch_factory_attr_group = {
 	.attrs = sec_touch_factory_attributes,
 };
 
+static void himax_free_factory_buffers(struct sec_rawdata_buffs *buffers)
+{
+	kfree(buffers->_rawdata);
+	kfree(buffers->_open);
+	kfree(buffers->_mopen);
+	kfree(buffers->_short);
+	kfree(buffers->_noise);
+	kfree(buffers->_lp_rawdata);
+	kfree(buffers->_lp_noise);
+	kfree(buffers->_gap_ver);
+	kfree(buffers->_gap_hor);
+	kfree(buffers);
+}
+
+static int himax_alloc_factory_buffers(void)
+{
+	struct sec_rawdata_buffs *buffers;
+	unsigned int tx = ic_data->HX_TX_NUM;
+	unsigned int rx = ic_data->HX_RX_NUM;
+	size_t nodes = (size_t)tx * rx;
+
+	buffers = kzalloc(sizeof(*buffers), GFP_KERNEL);
+	if (!buffers)
+		return -ENOMEM;
+
+	buffers->_rawdata = kcalloc(nodes, sizeof(*buffers->_rawdata), GFP_KERNEL);
+	buffers->_open = kcalloc(nodes, sizeof(*buffers->_open), GFP_KERNEL);
+	buffers->_mopen = kcalloc(nodes, sizeof(*buffers->_mopen), GFP_KERNEL);
+	buffers->_short = kcalloc(nodes, sizeof(*buffers->_short), GFP_KERNEL);
+	buffers->_noise = kcalloc(nodes, sizeof(*buffers->_noise), GFP_KERNEL);
+	buffers->_lp_rawdata = kcalloc(nodes, sizeof(*buffers->_lp_rawdata), GFP_KERNEL);
+	buffers->_lp_noise = kcalloc(nodes, sizeof(*buffers->_lp_noise), GFP_KERNEL);
+	buffers->_gap_ver = kcalloc((size_t)(tx - g_gap_vertical_partial) * rx,
+				    sizeof(*buffers->_gap_ver), GFP_KERNEL);
+	buffers->_gap_hor = kcalloc((size_t)tx * (rx - g_gap_horizontal_partial),
+				    sizeof(*buffers->_gap_hor), GFP_KERNEL);
+	if (!buffers->_rawdata || !buffers->_open || !buffers->_mopen ||
+	    !buffers->_short || !buffers->_noise || !buffers->_lp_rawdata ||
+	    !buffers->_lp_noise || !buffers->_gap_ver || !buffers->_gap_hor) {
+		himax_free_factory_buffers(buffers);
+		return -ENOMEM;
+	}
+
+	buffers->f_crtra_ready = HX_THRESHOLD_NOT_READY;
+	buffers->f_ready_rawdata = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_open = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_mopen = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_short = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_noise = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_lp_rawdata = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_lp_noise = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_gap_ver = HX_RAWDATA_NOT_READY;
+	buffers->f_ready_gap_hor = HX_RAWDATA_NOT_READY;
+	g_sec_raw_buff = buffers;
+
+	return 0;
+}
+
 int sec_touch_sysfs(struct himax_ts_data *data)
 {
 	int ret;
 
-	/* /sys/class/sec/tsp */
+	/* sec_cmd_init() publishes commands that access these buffers. */
+	ret = himax_alloc_factory_buffers();
+	if (ret) {
+		E("%s: Failed to allocate factory buffers: %d\n", __func__, ret);
+		return ret;
+	}
+
+	data->sec.wait_cmd_result_done = true;
 	ret = sec_cmd_init(&data->sec, sec_cmds,
 				ARRAY_SIZE(sec_cmds), SEC_CLASS_DEVT_TSP);
 	if (ret < 0) {
 		E("%s %s Failed to create device (tsp)!\n",
 				HIMAX_LOG_TAG, __func__);
-		goto err_init_cmd;
+		goto err_free_buffers;
 	}
-
-	data->sec.wait_cmd_result_done = true;
 
 	ret = sysfs_create_link(&data->sec.fac_dev->kobj,
 				&data->input_dev->dev.kobj, "input");
@@ -5496,94 +5559,34 @@ int sec_touch_sysfs(struct himax_ts_data *data)
 		E("%s %s: Failed to create input symbolic link\n",
 				HIMAX_LOG_TAG, __func__);
 
-	/* /sys/class/sec/tsp/... */
-	if (sysfs_create_group
-		(&data->sec.fac_dev->kobj, &sec_touch_factory_attr_group)) {
-		E("%s %sFailed to create sysfs group(tsp)!\n",
+	ret = sysfs_create_group(&data->sec.fac_dev->kobj,
+				 &sec_touch_factory_attr_group);
+	if (ret) {
+		E("%s %s: Failed to create sysfs group (tsp)!\n",
 				HIMAX_LOG_TAG, __func__);
-		goto err_sec_fac_dev_attr;
+		sysfs_remove_link(&data->sec.fac_dev->kobj, "input");
+		sec_cmd_exit(&data->sec, SEC_CLASS_DEVT_TSP);
+		goto err_free_buffers;
 	}
-
-	I("Now init rawdata buffs\n");
-	g_sec_raw_buff = kzalloc(sizeof(struct sec_rawdata_buffs), GFP_KERNEL);
-	g_sec_raw_buff->_rawdata =
-		kzalloc(sizeof(uint32_t) * ic_data->HX_TX_NUM * ic_data->HX_RX_NUM,
-			GFP_KERNEL);
-	g_sec_raw_buff->_open =
-		kzalloc(sizeof(uint32_t) * ic_data->HX_TX_NUM * ic_data->HX_RX_NUM,
-			GFP_KERNEL);
-	g_sec_raw_buff->_mopen =
-		kzalloc(sizeof(uint32_t) * ic_data->HX_TX_NUM * ic_data->HX_RX_NUM,
-			GFP_KERNEL);
-	g_sec_raw_buff->_short =
-		kzalloc(sizeof(uint32_t) * ic_data->HX_TX_NUM * ic_data->HX_RX_NUM,
-			GFP_KERNEL);
-	g_sec_raw_buff->_noise =
-		kzalloc(sizeof(int) * ic_data->HX_TX_NUM * ic_data->HX_RX_NUM,
-			GFP_KERNEL);
-	g_sec_raw_buff->_lp_rawdata =
-		kzalloc(sizeof(uint32_t) * ic_data->HX_TX_NUM * ic_data->HX_RX_NUM,
-			GFP_KERNEL);
-	g_sec_raw_buff->_lp_noise =
-		kzalloc(sizeof(int) * ic_data->HX_TX_NUM * ic_data->HX_RX_NUM,
-			GFP_KERNEL);
-	g_sec_raw_buff->_gap_ver =
-		kzalloc(sizeof(int) * (ic_data->HX_TX_NUM - g_gap_vertical_partial) * ic_data->HX_RX_NUM, GFP_KERNEL);
-	g_sec_raw_buff->_gap_hor =
-		kzalloc(sizeof(int) * ic_data->HX_TX_NUM * (ic_data->HX_RX_NUM - g_gap_horizontal_partial), GFP_KERNEL);
-	g_sec_raw_buff->f_crtra_ready = HX_THRESHOLD_NOT_READY;
-	g_sec_raw_buff->f_ready_rawdata = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_open = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_mopen = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_short = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_noise = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_lp_rawdata = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_lp_noise = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_gap_ver = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_gap_hor = HX_RAWDATA_NOT_READY;
 
 	return 0;
 
-err_sec_fac_dev_attr:
-err_init_cmd:
-	return -ENODEV;
+err_free_buffers:
+	himax_free_factory_buffers(g_sec_raw_buff);
+	g_sec_raw_buff = NULL;
+	return ret;
 }
 
 EXPORT_SYMBOL(sec_touch_sysfs);
 
 void sec_touch_sysfs_remove(struct himax_ts_data *data)
 {
-	E("%s %s: Entering!\n", HIMAX_LOG_TAG,
-			__func__);
 	sysfs_remove_link(&data->sec.fac_dev->kobj, "input");
 	sysfs_remove_group(&data->sec.fac_dev->kobj,
 				&sec_touch_factory_attr_group);
 	sec_cmd_exit(&data->sec, SEC_CLASS_DEVT_TSP);
-	I("Now remove raw data buffs\n");
-
-	kfree(g_sec_raw_buff->_rawdata);
-	kfree(g_sec_raw_buff->_open);
-	kfree(g_sec_raw_buff->_mopen);
-	kfree(g_sec_raw_buff->_short);
-	kfree(g_sec_raw_buff->_noise);
-	kfree(g_sec_raw_buff->_lp_rawdata);
-	kfree(g_sec_raw_buff->_lp_noise);
-	kfree(g_sec_raw_buff->_gap_ver);
-	kfree(g_sec_raw_buff->_gap_hor);
-	g_sec_raw_buff->f_crtra_ready = HX_THRESHOLD_NOT_READY;
-	g_sec_raw_buff->f_ready_rawdata = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_open = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_mopen = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_short = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_noise = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_lp_rawdata = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_lp_noise = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_gap_ver = HX_RAWDATA_NOT_READY;
-	g_sec_raw_buff->f_ready_gap_hor = HX_RAWDATA_NOT_READY;
-
-	kfree(g_sec_raw_buff);
-	E("%s %s: End!\n", HIMAX_LOG_TAG,
-			__func__);
+	himax_free_factory_buffers(g_sec_raw_buff);
+	g_sec_raw_buff = NULL;
 }
 
 EXPORT_SYMBOL(sec_touch_sysfs_remove);
