@@ -19,6 +19,8 @@
 
 #include "wacom_dev.h"
 
+#define WACOM_RESUME_TIMEOUT_MS 500
+
 struct wacom_i2c *g_wac_i2c;
 static void wacom_i2c_cover_handler(struct wacom_i2c *wac_i2c, char *data);
 
@@ -97,12 +99,13 @@ int wacom_i2c_send_sel(struct wacom_i2c *wac_i2c, const char *buf, int count, bo
 
 	/* in LPM, waiting blsp block resume */
 	if (wac_i2c->pm_suspend) {
-		__pm_wakeup_event(wac_i2c->wacom_ws, jiffies_to_msecs(500));
-		ret = wait_for_completion_interruptible_timeout(&wac_i2c->resume_done, msecs_to_jiffies(500));
+		__pm_wakeup_event(wac_i2c->wacom_ws, WACOM_RESUME_TIMEOUT_MS);
+		ret = wait_for_completion_interruptible_timeout(&wac_i2c->resume_done,
+				msecs_to_jiffies(WACOM_RESUME_TIMEOUT_MS));
 		if (ret <= 0) {
 			input_err(true, &wac_i2c->client->dev,
-					"%s: LPM: pm resume is not handled [timeout]\n", __func__);
-			return -ENOMEM;
+					"%s: LPM: pm resume wait failed: %d\n", __func__, ret);
+			return ret ? ret : -ETIMEDOUT;
 		} else {
 			input_info(true, &wac_i2c->client->dev,
 					"%s: run LPM interrupt handler, %d\n", __func__, jiffies_to_msecs(ret));
@@ -163,12 +166,13 @@ int wacom_i2c_recv_sel(struct wacom_i2c *wac_i2c, char *buf, int count, bool mod
 
 	/* in LPM, waiting blsp block resume */
 	if (wac_i2c->pm_suspend) {
-		__pm_wakeup_event(wac_i2c->wacom_ws, jiffies_to_msecs(500));
-		ret = wait_for_completion_interruptible_timeout(&wac_i2c->resume_done, msecs_to_jiffies(500));
+		__pm_wakeup_event(wac_i2c->wacom_ws, WACOM_RESUME_TIMEOUT_MS);
+		ret = wait_for_completion_interruptible_timeout(&wac_i2c->resume_done,
+				msecs_to_jiffies(WACOM_RESUME_TIMEOUT_MS));
 		if (ret <= 0) {
 			input_err(true, &wac_i2c->client->dev,
-					"%s: LPM: pm resume is not handled [timeout]\n", __func__);
-			return -ENOMEM;
+					"%s: LPM: pm resume wait failed: %d\n", __func__, ret);
+			return ret ? ret : -ETIMEDOUT;
 		} else {
 			input_info(true, &wac_i2c->client->dev,
 					"%s: run LPM interrupt handler, %d\n", __func__, jiffies_to_msecs(ret));
@@ -1492,9 +1496,10 @@ static irqreturn_t wacom_interrupt(int irq, void *dev_id)
 
 	/* in LPM, waiting blsp block resume */
 	if (wac_i2c->pm_suspend) {
-		__pm_wakeup_event(wac_i2c->wacom_ws, jiffies_to_msecs(500));
+		__pm_wakeup_event(wac_i2c->wacom_ws, WACOM_RESUME_TIMEOUT_MS);
 		/* waiting for blsp block resuming, if not occurs i2c error */
-		ret = wait_for_completion_interruptible_timeout(&wac_i2c->resume_done, msecs_to_jiffies(500));
+		ret = wait_for_completion_interruptible_timeout(&wac_i2c->resume_done,
+				msecs_to_jiffies(WACOM_RESUME_TIMEOUT_MS));
 		if (ret <= 0) {
 			input_err(true, &wac_i2c->client->dev, "LPM: pm resume is not handled [%d]\n", ret);
 			return IRQ_HANDLED;
