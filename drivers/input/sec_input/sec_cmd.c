@@ -51,15 +51,15 @@ void sec_cmd_set_cmd_exit(struct sec_cmd_data *data)
 {
 #ifdef USE_SEC_CMD_QUEUE
 	mutex_lock(&data->fifo_lock);
-	if (kfifo_len(&data->cmd_queue)) {
+	if (!data->cmd_stopping && kfifo_len(&data->cmd_queue)) {
 		pr_info("%s: %s %s: do next cmd, left cmd[%d]\n", dev_name(data->fac_dev), SECLOG, __func__,
 			(int)(kfifo_len(&data->cmd_queue) / sizeof(struct command)));
-		mutex_unlock(&data->fifo_lock);
-
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_DUAL_FOLDABLE)
+		mutex_unlock(&data->fifo_lock);
 		sec_cmd_execution(data, false);
 #else
-		schedule_work(&data->cmd_work.work);
+		schedule_delayed_work(&data->cmd_work, 0);
+		mutex_unlock(&data->fifo_lock);
 #endif
 	} else {
 		mutex_unlock(&data->fifo_lock);
@@ -275,6 +275,10 @@ static void sec_cmd_store_function(struct sec_cmd_data *data)
 	}
 
 	mutex_lock(&data->fifo_lock);
+	if (data->cmd_stopping) {
+		mutex_unlock(&data->fifo_lock);
+		return;
+	}
 	if (kfifo_len(&data->cmd_queue)) {
 		ret = kfifo_out(&data->cmd_queue, &cmd, sizeof(struct command));
 		if (!ret) {
@@ -461,6 +465,10 @@ __visible_for_testing ssize_t sec_cmd_store(struct device *dev, struct device_at
 	}
 
 	mutex_lock(&data->fifo_lock);
+	if (data->cmd_stopping) {
+		mutex_unlock(&data->fifo_lock);
+		return -ENODEV;
+	}
 	queue_size = (kfifo_len(&data->cmd_queue) / sizeof(struct command));
 
 	if (kfifo_avail(&data->cmd_queue) && (queue_size < SEC_CMD_MAX_QUEUE)) {
@@ -707,6 +715,7 @@ int sec_cmd_init(struct sec_cmd_data *data, struct sec_cmd *cmds,
 		goto err_alloc_queue;
 	}
 	mutex_init(&data->fifo_lock);
+	data->cmd_stopping = false;
 	mutex_init(&data->wait_lock);
 	init_completion(&data->cmd_result_done);
 	complete_all(&data->cmd_result_done);
@@ -794,6 +803,7 @@ err_alloc_queue:
 	kfree(data->cmd_result);
 err_alloc_cmd_result:
 	mutex_destroy(&data->cmd_lock);
+	mutex_destroy(&data->fs_lock);
 	list_del(&data->cmd_list_head);
 	return -ENODEV;
 }
@@ -801,13 +811,17 @@ EXPORT_SYMBOL(sec_cmd_init);
 
 void sec_cmd_exit(struct sec_cmd_data *data, int devt)
 {
-#ifdef USE_SEC_CMD_QUEUE
-	struct command cmd = {{0}};
-	int ret;
-#endif
-
 	pr_info("%s: %s %s\n", dev_name(data->fac_dev), SECLOG, __func__);
+#ifdef USE_SEC_CMD_QUEUE
+	mutex_lock(&data->fifo_lock);
+	data->cmd_stopping = true;
+	mutex_unlock(&data->fifo_lock);
+	complete_all(&data->cmd_result_done);
+#endif
 	sysfs_remove_group(&data->fac_dev->kobj, &sec_fac_attr_group);
+#ifdef USE_SEC_CMD_QUEUE
+	cancel_delayed_work_sync(&data->cmd_work);
+#endif
 	dev_set_drvdata(data->fac_dev, NULL);
 #if IS_ENABLED(CONFIG_DRV_SAMSUNG)
 	sec_device_destroy(data->fac_dev->devt);
@@ -815,25 +829,14 @@ void sec_cmd_exit(struct sec_cmd_data *data, int devt)
 	device_destroy(tsp_sec_class, devt);
 #endif
 #ifdef USE_SEC_CMD_QUEUE
-	mutex_lock(&data->fifo_lock);
-	while (kfifo_len(&data->cmd_queue)) {
-		ret = kfifo_out(&data->cmd_queue, &cmd, sizeof(struct command));
-		if (!ret) {
-			pr_err("%s %s: kfifo_out failed, it seems empty, ret=%d\n", SECLOG, __func__, ret);
-		}
-		pr_info("%s %s: remove pending commands: %s", SECLOG, __func__, cmd.cmd);
-	}
-	mutex_unlock(&data->fifo_lock);
-	mutex_destroy(&data->fifo_lock);
 	kfifo_free(&data->cmd_queue);
+	mutex_destroy(&data->fifo_lock);
 	mutex_destroy(&data->wait_lock);
-
-	cancel_delayed_work_sync(&data->cmd_work);
-	flush_delayed_work(&data->cmd_work);
 #endif
 	data->fac_dev = NULL;
 	kfree(data->cmd_result);
 	mutex_destroy(&data->cmd_lock);
+	mutex_destroy(&data->fs_lock);
 	list_del(&data->cmd_list_head);
 
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_DUAL_FOLDABLE)

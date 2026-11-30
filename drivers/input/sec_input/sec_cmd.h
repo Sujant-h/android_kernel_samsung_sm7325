@@ -133,6 +133,7 @@ struct sec_cmd_data {
 	struct mutex		cmd_lock;
 	struct mutex		fs_lock;
 #ifdef USE_SEC_CMD_QUEUE
+	bool			cmd_stopping; /* protected by fifo_lock */
 	struct kfifo		cmd_queue;
 	struct mutex		fifo_lock;
 	struct delayed_work	cmd_work;
