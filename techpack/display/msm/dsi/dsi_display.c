@@ -8985,6 +8985,14 @@ int dsi_display_post_enable(struct dsi_display *display)
 			DSI_ALL_CLKS, DSI_CLK_OFF);
 #endif
 
+#if defined(CONFIG_DISPLAY_SAMSUNG)
+	if (!rc && vdd->aot_reset_regulator_late &&
+	    !(display->panel->cur_mode->dsi_mode_flags & DSI_MODE_FLAG_POMS)) {
+		int display_idx = vdd->ndx;
+
+		ss_panel_notifier_call_chain(PANEL_EVENT_POST_ENABLE, &display_idx);
+	}
+#endif
 	mutex_unlock(&display->display_lock);
 
 #if defined(CONFIG_DISPLAY_SAMSUNG)
@@ -9051,6 +9059,14 @@ int dsi_display_pre_disable(struct dsi_display *display)
 			dsi_panel_pre_mode_switch_to_cmd(display->panel);
 		}
 	} else {
+#if defined(CONFIG_DISPLAY_SAMSUNG)
+		if (vdd->aot_reset_regulator_late) {
+			int display_idx = vdd->ndx;
+
+			ss_panel_notifier_call_chain(PANEL_EVENT_PRE_DISABLE,
+						     &display_idx);
+		}
+#endif
 		rc = dsi_panel_pre_disable(display->panel);
 		if (rc)
 			DSI_ERR("[%s] panel pre-disable failed, rc=%d\n",

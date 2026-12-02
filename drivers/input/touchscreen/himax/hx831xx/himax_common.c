@@ -16,11 +16,46 @@
 #include "himax_inspection.h"
 #include "himax_modular.h"
 
+#if IS_REACHABLE(CONFIG_DISPLAY_SAMSUNG)
+#include "../../../../../techpack/display/msm/samsung/ss_panel_notify.h"
+#endif
+
 #define HIMAX_RESUME_MAX_ATTEMPTS 3
 #define HIMAX_RESUME_RETRY_MS 200
 
 static void himax_resume_work(struct work_struct *work);
 static int himax_ctrl_lcd_regulators(struct himax_ts_data *ts, bool on);
+
+#if IS_REACHABLE(CONFIG_DISPLAY_SAMSUNG)
+static int himax_panel_event(struct notifier_block *nb, unsigned long event,
+			     void *data)
+{
+	struct himax_ts_data *ts = container_of(nb, struct himax_ts_data,
+					       panel_notifier);
+	const int *display_idx = data;
+	int ret;
+
+	if (event < PANEL_EVENT_PRE_DISABLE || event > PANEL_EVENT_POST_ENABLE ||
+	    !display_idx || *display_idx != 0)
+		return NOTIFY_DONE;
+
+	switch (event) {
+	case PANEL_EVENT_PRE_DISABLE:
+		himax_chip_common_suspend(ts);
+		break;
+	case PANEL_EVENT_PRE_RESET:
+		mutex_lock(&ts->device_lock);
+		ret = himax_ctrl_lcd_reset_regulator(ts, false);
+		mutex_unlock(&ts->device_lock);
+		return notifier_from_errno(ret);
+	case PANEL_EVENT_POST_ENABLE:
+		schedule_delayed_work(&ts->resume_work, 0);
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+#endif
 
 #define TOUCH_PRINT_INFO_DWORK_TIME 30000 /* 30 secs */
 
@@ -3093,6 +3128,16 @@ int himax_chip_common_init(void)
 	INIT_DELAYED_WORK(&ts->work_read_info, himax_read_info_work);
 	schedule_work(&ts->work_read_info.work);
 
+#if IS_REACHABLE(CONFIG_DISPLAY_SAMSUNG)
+	if (ts->pdata->panel_reset) {
+		ts->panel_notifier.notifier_call = himax_panel_event;
+		err = ss_panel_notifier_register(&ts->panel_notifier);
+		if (!err)
+			WRITE_ONCE(ts->panel_notifier_registered, true);
+		else
+			E("panel notifier registration failed: %d\n", err);
+	}
+#endif
 	g_hx_chip_inited = true;
 	return 0;
 
@@ -3158,6 +3203,11 @@ err_xfer_buff_fail:
 void himax_chip_common_deinit(void)
 {
 	struct himax_ts_data *ts = private_ts;
+
+#if IS_REACHABLE(CONFIG_DISPLAY_SAMSUNG)
+	if (ts->panel_notifier_registered)
+		ss_panel_notifier_unregister(&ts->panel_notifier);
+#endif
 
 #ifdef SEC_FACTORY_MODE
 	sec_touch_sysfs_remove(ts);
@@ -3365,12 +3415,14 @@ int himax_chip_common_suspend(struct himax_ts_data *ts)
 			HIMAX_LOG_TAG, __func__, ts->SMWP_enable, ts->cover_closed);
 
 	if (ts->suspended) {
-		if (resume_attempted) {
-			if (atomic_read(&ts->suspend_mode) == HIMAX_STATE_POWER_OFF)
-				goto power_off;
-			if (!himax_ctrl_lcd_regulators(ts, true))
-				himax_ctrl_lcd_reset_regulator(ts, true);
-		}
+		int mode = atomic_read(&ts->suspend_mode);
+
+		if (resume_attempted && mode == HIMAX_STATE_POWER_OFF)
+			goto power_off;
+		/* Pre-reset may have released the vote before resume work ran. */
+		if (mode == HIMAX_STATE_LPM &&
+		    !himax_ctrl_lcd_regulators(ts, true))
+			himax_ctrl_lcd_reset_regulator(ts, true);
 		I("%s: Already suspended. Skipped.\n", __func__);
 		goto END;
 	} else {
@@ -3484,7 +3536,7 @@ static int himax_resume_locked(struct himax_ts_data *ts)
 	suspend_mode = atomic_read(&ts->suspend_mode);
 	gesture_suspended = suspend_mode == HIMAX_STATE_LPM;
 
-	/* The tablet power HAL only sends display-on late. */
+	/* Release any remaining gesture votes when the panel is ready. */
 	ret = himax_ctrl_lcd_reset_regulator(ts, false);
 	if (ret)
 		return ret;

@@ -5335,6 +5335,16 @@ int dsi_panel_prepare(struct dsi_panel *panel)
 
 #if defined(CONFIG_DISPLAY_SAMSUNG)
 	if (vdd->aot_reset_regulator_late) {
+		int display_idx = vdd->ndx;
+
+		/* Let TDDI release its reset vote before pulsing the line. */
+		rc = notifier_to_errno(ss_panel_notifier_call_chain(
+				PANEL_EVENT_PRE_RESET, &display_idx));
+		if (rc) {
+			DSI_ERR("[%s] TDDI pre-reset failed: %d\n", panel->name, rc);
+			goto error;
+		}
+
 		rc = dsi_panel_reset_regulator(panel, true);
 		if (rc) {
 			DSI_ERR("[%s] late reset failed: %d\n", panel->name, rc);

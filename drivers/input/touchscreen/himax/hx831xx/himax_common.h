@@ -365,6 +365,8 @@ struct himax_ts_data {
 	bool suspended;
 	struct mutex transition_lock;
 	struct delayed_work resume_work;
+	struct notifier_block panel_notifier;
+	bool panel_notifier_registered;
 	unsigned int resume_attempts;
 	bool gesture_irq_wake;
 	bool panel_reset_held;

@@ -5432,6 +5432,10 @@ static ssize_t enabled_store(struct device *dev, struct device_attribute *attr,
 
 	input_info(true, ts->dev, "%s: %d %d\n", __func__, buff[0], buff[1]);
 
+	/* Shared-reset panels drive touch power from the DSI sequence. */
+	if (READ_ONCE(ts->panel_notifier_registered))
+		return count;
+
 	if (buff[0] == DISPLAY_STATE_ON || buff[0] == DISPLAY_STATE_DOZE || buff[0] == DISPLAY_STATE_DOZE_SUSPEND) {
 		if (buff[1] == DISPLAY_EVENT_EARLY) {
 			mutex_lock(&ts->device_lock);

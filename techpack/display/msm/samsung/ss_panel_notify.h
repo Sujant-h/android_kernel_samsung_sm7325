@@ -35,6 +35,10 @@ enum panel_notifier_event_t {
 	PANEL_EVENT_TEST_MODE_CHANGED,
 	PANEL_EVENT_SCREEN_MODE_CHANGED,
 	PANEL_EVENT_ESD,
+	/* Synchronous events for TDDI clients. Data is the display index. */
+	PANEL_EVENT_PRE_DISABLE,
+	PANEL_EVENT_PRE_RESET,
+	PANEL_EVENT_POST_ENABLE,
 };
 
 enum panel_notifier_event_ub_con_state {
