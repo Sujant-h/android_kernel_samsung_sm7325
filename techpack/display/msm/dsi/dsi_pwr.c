@@ -170,26 +170,30 @@ static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs, bool enable)
 	struct samsung_display_driver_data *vdd = NULL;
 	/* Continuous splash acquires the same reset vote as panel prepare. */
 	struct dsi_vreg *reset = NULL;
+	/* Outside splash, dsi_panel_reset_regulator() owns the reset vote. */
+	bool reset_sequenced = false;
 	bool reset_acquired = false;
 
 	/* qcom supplys has only 1 count for each one */
 	/* only samsung count will be 2~5 */
 	if (regs->count > 1) {
 		panel = container_of(regs, struct dsi_panel, power_info);
-		if (panel) {
-			if (panel->panel_private)
-				vdd = panel->panel_private;
-			else
-				DSI_ERR("No panel private\n");
-
+		vdd = panel->panel_private;
+		/*
+		 * dsi_display_init() votes before bind sets panel->host and the
+		 * Samsung private data. container_of(NULL) is not NULL, so only
+		 * derive the display once the host exists.
+		 */
+		if (panel->host)
 			display = container_of(panel->host, struct dsi_display, host);
-			if (!display)
-				DSI_ERR("No dsi_display\n");
-		} else
-			DSI_ERR("No panel\n");
-	}
-	if (panel && vdd && display &&
-	    (vdd->aot_reset_regulator || vdd->aot_reset_regulator_late)) {
+
+		/*
+		 * Track every DSI vote on the reset line, including the early
+		 * dsi_display_init() vote taken before the AOT flags are parsed.
+		 * dsi_panel_reset_regulator() only drops a tracked vote, so an
+		 * untracked one would keep the line high and swallow every
+		 * reset pulse until reboot.
+		 */
 		for (i = 0; i < regs->count; i++) {
 			vreg = &regs->vregs[i];
 			if (!strcmp(vreg->vreg_name, "panel_reset") ||
@@ -199,6 +203,8 @@ static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs, bool enable)
 				break;
 			}
 		}
+		reset_sequenced = reset && vdd && display &&
+			(vdd->aot_reset_regulator || vdd->aot_reset_regulator_late);
 	}
 #endif
 
@@ -208,7 +214,8 @@ static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs, bool enable)
 
 #if defined(CONFIG_DISPLAY_SAMSUNG)
 			if (vreg == reset &&
-			    (!display->is_cont_splash_enabled || reset->reset_ref_held))
+			    (reset->reset_ref_held ||
+			     (reset_sequenced && !display->is_cont_splash_enabled)))
 				continue;
 #endif
 
@@ -261,11 +268,12 @@ static int dsi_pwr_enable_vregs(struct dsi_regulator_info *regs, bool enable)
 			vreg = &regs->vregs[i];
 
 #if defined(CONFIG_DISPLAY_SAMSUNG)
-			if (panel && vdd && display) {
-				if (vreg == reset &&
-				    (!display->is_cont_splash_enabled || !reset->reset_ref_held))
-					continue;
+			if (vreg == reset &&
+			    (!reset->reset_ref_held ||
+			     (reset_sequenced && !display->is_cont_splash_enabled)))
+				continue;
 
+			if (panel && vdd && display) {
 				if (vdd->boost_early_off && !strcmp(vreg->vreg_name, "panel_boost_en")) {
 					if (regulator_is_enabled(regs->vregs[i].vreg)) {
 						/* Defence if boost_en is not off, due to no brightness 0 btw screen on-off */
