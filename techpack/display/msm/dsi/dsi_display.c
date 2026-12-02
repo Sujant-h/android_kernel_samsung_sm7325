@@ -8812,7 +8812,12 @@ int dsi_display_enable(struct dsi_display *display)
 
 		mutex_lock(&display->display_lock);
 
-		dsi_panel_enable(display->panel);
+		rc = dsi_panel_enable(display->panel);
+		if (rc) {
+			vdd->samsung_splash_enabled = false;
+			mutex_unlock(&display->display_lock);
+			return rc;
+		}
 
 		/* In case of that first commit includes VRR, it should handle VRR or multi resolution.
 		 * dsi_mode_flags has no DSI_MODE_FLAG_DMS set which is set in

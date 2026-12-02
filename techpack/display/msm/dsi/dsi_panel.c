@@ -5797,11 +5797,25 @@ int dsi_panel_enable(struct dsi_panel *panel)
 #else
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_ON);
 #endif
-	if (rc)
+	if (rc) {
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_ON cmds, rc=%d\n",
-		       panel->name, rc);
-	else
-		panel->panel_initialized = true;
+			panel->name, rc);
+		panel->panel_initialized = false;
+		panel->power_mode = SDE_MODE_DPMS_OFF;
+#if defined(CONFIG_DISPLAY_SAMSUNG)
+		mutex_lock(&vdd->panel_lpm.lpm_lock);
+		mutex_lock(&vdd->vdd_lock);
+		vdd->display_enabled = false;
+		vdd->display_on = false;
+		vdd->display_status_dsi.wait_disp_on = false;
+		vdd->display_status_dsi.wait_actual_disp_on = false;
+		ss_set_panel_state(vdd, PANEL_PWR_OFF);
+		mutex_unlock(&vdd->vdd_lock);
+		mutex_unlock(&vdd->panel_lpm.lpm_lock);
+#endif
+		goto unlock;
+	}
+	panel->panel_initialized = true;
 
 #if defined(CONFIG_DISPLAY_SAMSUNG)
 	LCD_INFO(vdd, "tx on_cmd -\n");
@@ -5811,6 +5825,7 @@ int dsi_panel_enable(struct dsi_panel *panel)
 	LCD_INFO(vdd, "--\n");
 #endif
 
+unlock:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
