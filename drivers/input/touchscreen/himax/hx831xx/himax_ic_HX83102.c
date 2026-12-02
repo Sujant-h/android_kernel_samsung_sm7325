@@ -332,31 +332,15 @@ static bool hx83102ab_sense_off(bool check_en)
 	return false;
 }
 
-static void hx83102ab_set_SMWP_enable(uint8_t SMWP_enable, bool suspended)
+static int hx83102ab_set_SMWP_enable(uint8_t SMWP_enable, bool suspended)
 {
-	uint8_t tmp_data[DATA_LEN_4];
-	uint8_t back_data[DATA_LEN_4];
-	uint8_t retry_cnt = 0;
+	int ret = -EIO;
 
-	g_core_fp.fp_sense_off(true);
-
-	do {
-		if (SMWP_enable) {
-			himax_in_parse_assign_cmd(fw_func_handshaking_pwd, tmp_data, 4);
-			g_core_fp.fp_register_write(pfw_op->addr_smwp_enable, DATA_LEN_4, tmp_data, 0);
-			himax_in_parse_assign_cmd(fw_func_handshaking_pwd, back_data, 4);
-		} else {
-			himax_in_parse_assign_cmd(fw_data_safe_mode_release_pw_reset, tmp_data, 4);
-			g_core_fp.fp_register_write(pfw_op->addr_smwp_enable, DATA_LEN_4, tmp_data, 0);
-			himax_in_parse_assign_cmd(fw_data_safe_mode_release_pw_reset, back_data, 4);
-		}
-
-		g_core_fp.fp_register_read(pfw_op->addr_smwp_enable, DATA_LEN_4, tmp_data, false);
-		/*KI("%s: tmp_data[0]=%d, SMWP_enable=%d, retry_cnt=%d\n", __func__, tmp_data[0],SMWP_enable,retry_cnt);*/
-		retry_cnt++;
-	} while ((tmp_data[3] != back_data[3] || tmp_data[2] != back_data[2] || tmp_data[1] != back_data[1]  || tmp_data[0] != back_data[0]) && retry_cnt < HIMAX_REG_RETRY_TIMES);
+	if (g_core_fp.fp_sense_off(true))
+		ret = himax_write_smwp(SMWP_enable);
 
 	g_core_fp.fp_sense_on(0x00);
+	return ret;
 }
 
 static void hx83102ab_set_HSEN_enable(uint8_t HSEN_enable, bool suspended)

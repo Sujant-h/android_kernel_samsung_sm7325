@@ -27,6 +27,8 @@
 #include "himax_common.h"
 #include <linux/slab.h>
 
+int himax_write_smwp(bool enable);
+
 #define DATA_LEN_8     8
 #define DATA_LEN_4     4
 #define ADDR_LEN_4     4
@@ -860,7 +862,7 @@ struct himax_core_fp {
 	uint32_t (*fp_check_CRC)(uint8_t *start_addr, int reload_length);
 	void (*fp_set_reload_cmd)(uint8_t *write_data, int idx, uint32_t cmd_from, uint32_t cmd_to, uint32_t cmd_beat);
 	bool (*fp_program_reload)(void);
-	void (*fp_set_SMWP_enable)(uint8_t SMWP_enable, bool suspended);
+	int (*fp_set_SMWP_enable)(uint8_t SMWP_enable, bool suspended);
 	void (*fp_set_HSEN_enable)(uint8_t HSEN_enable, bool suspended);
 	void (*fp_diag_register_set)(uint8_t diag_command, uint8_t storage_type);
 #ifdef SEC_FACTORY_MODE
@@ -941,7 +943,7 @@ struct himax_core_fp {
 	void (*fp_ic_reset)(uint8_t loadconfig, uint8_t int_off);
 	int (*fp_ic_esd_recovery)(int hx_esd_event, int hx_zero_event, int length);
 	void (*fp_esd_ic_reset)(void);
-	void (*fp_resend_cmd_func)(bool suspended);
+	int (*fp_resend_cmd_func)(bool suspended, uint8_t smwp_enable);
 #ifdef HX_TP_PROC_GUEST_INFO
 	int (*guest_info_get_status)(void);
 	int (*read_guest_info)(void);

@@ -544,16 +544,25 @@ static void himax_apply_aot_state(struct himax_ts_data *ts)
 	}
 }
 
-void himax_set_aot(struct himax_ts_data *ts, bool enable)
+int himax_set_aot(struct himax_ts_data *ts, bool enable)
 {
+	int ret = 0;
+
 	mutex_lock(&ts->device_lock);
+	if (!ts->suspended) {
+		ret = g_core_fp.fp_set_SMWP_enable(enable, false);
+		if (ret)
+			goto unlock;
+	}
+
 	WRITE_ONCE(ts->aot_enabled, enable);
 	ts->aot_pending = true;
-	if (!ts->suspended) {
+	if (!ts->suspended)
 		himax_apply_aot_state(ts);
-		g_core_fp.fp_set_SMWP_enable(ts->SMWP_enable, false);
-	}
+
+unlock:
 	mutex_unlock(&ts->device_lock);
+	return ret;
 }
 
 static ssize_t himax_SMWP_write(struct file *file, const char *buff,
@@ -561,6 +570,7 @@ static ssize_t himax_SMWP_write(struct file *file, const char *buff,
 {
 	struct himax_ts_data *ts = private_ts;
 	char buf[80] = {0};
+	int ret;
 
 	if (len >= 80) {
 		I("%s: no command exceeds 80 chars.\n", __func__);
@@ -573,7 +583,9 @@ static ssize_t himax_SMWP_write(struct file *file, const char *buff,
 	if (!len || (buf[0] != '0' && buf[0] != '1'))
 		return -EINVAL;
 
-	himax_set_aot(ts, buf[0] == '1');
+	ret = himax_set_aot(ts, buf[0] == '1');
+	if (ret)
+		return ret;
 	I("%s: requested SMART_WAKEUP = %d.\n", __func__, buf[0] == '1');
 	return len;
 }
@@ -3442,7 +3454,8 @@ int himax_chip_common_suspend(struct himax_ts_data *ts)
 
 #if defined(HX_SMART_WAKEUP) || defined(HX_HIGH_SENSE) || defined(HX_USB_DETECT_GLOBAL)
 #ifndef HX_RESUME_SEND_CMD
-	g_core_fp.fp_resend_cmd_func(ts->suspended);
+	if (g_core_fp.fp_resend_cmd_func(true, ts->SMWP_enable))
+		goto power_off;
 #endif
 #endif
 #ifdef HX_SMART_WAKEUP
@@ -3603,6 +3616,16 @@ static int himax_resume_locked(struct himax_ts_data *ts)
 		return -EIO;
 	}
 
+#if defined(HX_SMART_WAKEUP) || defined(HX_HIGH_SENSE) || defined(HX_USB_DETECT_GLOBAL)
+	if (g_core_fp.fp_resend_cmd_func) {
+		ret = g_core_fp.fp_resend_cmd_func(false, ts->aot_enabled);
+		if (ret) {
+			atomic_set(&ts->suspend_mode, suspend_mode);
+			return ret;
+		}
+	}
+#endif
+
 	if (ts->gesture_irq_wake) {
 		ret = disable_irq_wake(ts->hx_irq);
 		if (ret)
@@ -3619,9 +3642,6 @@ static int himax_resume_locked(struct himax_ts_data *ts)
 	ts->prox_power_off = 0;
 
 #if defined(HX_SMART_WAKEUP) || defined(HX_HIGH_SENSE) || defined(HX_USB_DETECT_GLOBAL)
-	if (g_core_fp.fp_resend_cmd_func != NULL)
-		g_core_fp.fp_resend_cmd_func(ts->suspended);
-
 #ifdef HX_CODE_OVERLAY
 	if (ts->SMWP_enable && ts->in_self_test == 0)
 		g_core_fp.fp_0f_overlay(3, 0);

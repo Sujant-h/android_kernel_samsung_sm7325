@@ -4898,8 +4898,8 @@ static void aot_enable(void *dev_data)
 	switch (sec->cmd_param[0]) {
 	case 0:
 	case 1:
-		himax_set_aot(ts, sec->cmd_param[0]);
-		sec->cmd_state = SEC_CMD_STATUS_OK;
+		sec->cmd_state = himax_set_aot(ts, sec->cmd_param[0]) ?
+			SEC_CMD_STATUS_FAIL : SEC_CMD_STATUS_OK;
 		break;
 	default:
 		sec->cmd_state = SEC_CMD_STATUS_FAIL;

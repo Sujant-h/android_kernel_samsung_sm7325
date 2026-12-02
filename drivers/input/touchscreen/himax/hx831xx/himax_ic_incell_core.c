@@ -941,29 +941,36 @@ static int himax_mcu_black_gest_ctrl(bool enable)
 }
 #endif
 
-static void himax_mcu_set_SMWP_enable(uint8_t SMWP_enable, bool suspended)
+int himax_write_smwp(bool enable)
 {
-	uint8_t tmp_data[DATA_LEN_4];
-	uint8_t back_data[DATA_LEN_4];
-	uint8_t retry_cnt = 0;
+	uint8_t expected[DATA_LEN_4];
+	uint8_t readback[DATA_LEN_4];
+	int attempt;
 
+	himax_in_parse_assign_cmd(enable ? fw_func_handshaking_pwd :
+				  fw_data_safe_mode_release_pw_reset,
+				  expected, sizeof(expected));
+
+	for (attempt = 0; attempt < HIMAX_REG_RETRY_TIMES; attempt++) {
+		if (g_core_fp.fp_register_write(pfw_op->addr_smwp_enable,
+					       sizeof(expected), expected, 0) != NO_ERR)
+			continue;
+		if (g_core_fp.fp_register_read(pfw_op->addr_smwp_enable,
+					      sizeof(readback), readback, 0) != NO_ERR)
+			continue;
+		if (!memcmp(readback, expected, sizeof(readback)))
+			return 0;
+	}
+
+	E("%s: failed to verify SMWP enable=%d\n", __func__, enable);
+	return -EIO;
+}
+
+static int himax_mcu_set_SMWP_enable(uint8_t SMWP_enable, bool suspended)
+{
 	I("%s: enable:%d, suspended=%d\n", __func__, SMWP_enable, suspended);
 
-	do {
-		if (SMWP_enable) {
-			himax_in_parse_assign_cmd(fw_func_handshaking_pwd, tmp_data, 4);
-			g_core_fp.fp_register_write(pfw_op->addr_smwp_enable, DATA_LEN_4, tmp_data, 0);
-			himax_in_parse_assign_cmd(fw_func_handshaking_pwd, back_data, 4);
-		} else {
-			himax_in_parse_assign_cmd(fw_data_safe_mode_release_pw_reset, tmp_data, 4);
-			g_core_fp.fp_register_write(pfw_op->addr_smwp_enable, DATA_LEN_4, tmp_data, 0);
-			himax_in_parse_assign_cmd(fw_data_safe_mode_release_pw_reset, back_data, 4);
-		}
-
-		g_core_fp.fp_register_read(pfw_op->addr_smwp_enable, DATA_LEN_4, tmp_data, 0);
-		/*I("%s: tmp_data[0]=%d, SMWP_enable=%d, retry_cnt=%d\n", __func__, tmp_data[0],SMWP_enable,retry_cnt);*/
-		retry_cnt++;
-	} while ((tmp_data[3] != back_data[3] || tmp_data[2] != back_data[2] || tmp_data[1] != back_data[1]  || tmp_data[0] != back_data[0]) && retry_cnt < HIMAX_REG_RETRY_TIMES);
+	return himax_write_smwp(SMWP_enable);
 }
 
 static void himax_mcu_set_HSEN_enable(uint8_t HSEN_enable, bool suspended)
@@ -2563,15 +2570,19 @@ static int hx_read_guest_info(void)
 #endif
 
 #if defined(HX_SMART_WAKEUP) || defined(HX_HIGH_SENSE) || defined(HX_USB_DETECT_GLOBAL)
-static void himax_mcu_resend_cmd_func(bool suspended)
+static int himax_mcu_resend_cmd_func(bool suspended, uint8_t smwp_enable)
 {
-
 	struct himax_ts_data *ts = private_ts;
+#ifdef HX_SMART_WAKEUP
+	int ret;
+#endif
 
 	I("%s, Entering\n", __func__);
 
 #ifdef HX_SMART_WAKEUP
-	g_core_fp.fp_set_SMWP_enable(ts->SMWP_enable, suspended);
+	ret = g_core_fp.fp_set_SMWP_enable(smwp_enable, suspended);
+	if (ret)
+		return ret;
 #endif
 #ifdef HX_HIGH_SENSE
 	g_core_fp.fp_set_HSEN_enable(ts->HSEN_enable, suspended);
@@ -2581,6 +2592,8 @@ static void himax_mcu_resend_cmd_func(bool suspended)
 #endif
 	if (ts->glove_enabled)
 		himax_set_ap_change_mode(HIGH_SENSITIVITY_MODE, ts->glove_enabled);
+
+	return 0;
 }
 #endif
 
@@ -2943,7 +2956,9 @@ int himax_zf_part_info(const struct firmware *fw_entry)
 
 #if defined(HX_SMART_WAKEUP) || defined(HX_HIGH_SENSE) || defined(HX_USB_DETECT_GLOBAL)
 			/*write back system config*/
-			g_core_fp.fp_resend_cmd_func(private_ts->suspended);
+			if (g_core_fp.fp_resend_cmd_func(private_ts->suspended,
+							 private_ts->SMWP_enable))
+				E("%s: failed to restore touch settings\n", __func__);
 #endif
 
 #if defined(HX_SMART_WAKEUP)
