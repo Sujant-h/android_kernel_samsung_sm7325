@@ -48,6 +48,8 @@
 #define TIMEOUT_READ_REG                    1000 /* unit:ms */
 #define FTS_RESUME_MAX_ATTEMPTS              3
 #define FTS_RESUME_RETRY_MS                  200
+/* Late enough for the first frame after "TP Ready", early enough to beat the user. */
+#define FTS_RESUME_CHECK_MS                  500
 #if FTS_POWER_SOURCE_CUST_EN
 #define FTS_VTG_MIN_UV                      2800000
 #define FTS_VTG_MAX_UV                      3300000
@@ -92,7 +94,7 @@ int fts_check_cid(struct fts_ts_data *ts_data, u8 id_h)
  *  Output:
  *  Return: return 0 if tp valid, otherwise return error code
  *****************************************************************************/
-int fts_wait_tp_to_valid(void)
+static int fts_wait_tp_to_valid_count(unsigned int *not_ready_reads)
 {
 	int ret = 0;
 	int cnt = 0;
@@ -105,6 +107,8 @@ int fts_wait_tp_to_valid(void)
 		ret = fts_read_reg(FTS_REG_CHIP_ID, &idh);
 		if (!ret && ((idh == chip_idh) || (fts_check_cid(ts_data, idh) == 0))) {
 			FTS_INFO("TP Ready,Device ID:0x%02x", idh);
+			if (not_ready_reads)
+				*not_ready_reads = cnt;
 			return 0;
 		} else
 			FTS_DEBUG("TP Not Ready,ReadData:0x%02x,ret:%d", idh, ret);
@@ -112,9 +116,16 @@ int fts_wait_tp_to_valid(void)
 		cnt++;
 		sec_delay(INTERVAL_READ_REG);
 	} while ((cnt * INTERVAL_READ_REG) < TIMEOUT_READ_REG);
+	if (not_ready_reads)
+		*not_ready_reads = cnt;
 	FTS_FUNC_EXIT();
 
 	return -EIO;
+}
+
+int fts_wait_tp_to_valid(void)
+{
+	return fts_wait_tp_to_valid_count(NULL);
 }
 
 /*****************************************************************************
@@ -782,7 +793,8 @@ static int fts_read_touchdata(struct fts_ts_data *data)
 	if ((buf[2] == 0xEF) && (buf[3] == 0xEF) && (buf[4] == 0xEF)) {
 		fts_release_all_finger();
 		/* check if need recovery fw */
-		fts_fw_recovery();
+		data->fw_recovery_ret = fts_fw_recovery();
+		data->fw_recovery_cnt++;
 		data->fw_is_running = true;
 		return 1;
 	}
@@ -911,7 +923,7 @@ static void fts_update_palm_flags(struct fts_ts_data *data)
 	}
 }
 
-static void fts_irq_read_report(void)
+static int fts_irq_read_report(void)
 {
 	int ret = 0;
 	struct fts_ts_data *ts_data = fts_data;
@@ -939,6 +951,7 @@ static void fts_irq_read_report(void)
 #if FTS_ESDCHECK_EN
 	fts_esdcheck_set_intr(0);
 #endif
+	return ret;
 }
 
 #if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
@@ -968,8 +981,19 @@ static void fts_wakeup_source_unregister(struct fts_ts_data *ts_data)
 }
 #endif
 
+/* Count every edge, so a report the post-resume check read is not read twice. */
+static irqreturn_t fts_irq_primary(int irq, void *data)
+{
+	struct fts_ts_data *ts = data;
+
+	atomic_inc(&ts->irq_events);
+	return IRQ_WAKE_THREAD;
+}
+
 static irqreturn_t fts_irq_handler(int irq, void *data)
 {
+	struct fts_ts_data *ts = data;
+	int events;
 #if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
 	int ret = 0;
 	struct fts_ts_data *ts_data = fts_data;
@@ -981,12 +1005,23 @@ static irqreturn_t fts_irq_handler(int irq, void *data)
 				msecs_to_jiffies(FTS_TIMEOUT_COMERR_PM));
 		if (!ret) {
 			FTS_ERROR("Bus don't resume from pm(deep),timeout,skip irq");
+			/* Handled without a read: a stuck INT is the resume check's case. */
+			mutex_lock(&ts->read_lock);
+			ts->irq_consumed = atomic_read(&ts->irq_events);
+			mutex_unlock(&ts->read_lock);
 			return IRQ_HANDLED;
 		}
 	}
 #endif
 
-	fts_irq_read_report();
+	mutex_lock(&ts->read_lock);
+	/* The post-resume check may already have read the report of this edge. */
+	events = atomic_read(&ts->irq_events);
+	if (events != ts->irq_consumed) {
+		ts->irq_consumed = events;
+		fts_irq_read_report();
+	}
+	mutex_unlock(&ts->read_lock);
 	return IRQ_HANDLED;
 }
 
@@ -998,7 +1033,7 @@ static int fts_irq_registration(struct fts_ts_data *ts_data)
 	ts_data->irq = gpio_to_irq(pdata->irq_gpio);
 	pdata->irq_gpio_flags = IRQF_TRIGGER_FALLING | IRQF_ONESHOT;
 	FTS_INFO("irq:%d, flag:%x", ts_data->irq, pdata->irq_gpio_flags);
-	ret = request_threaded_irq(ts_data->irq, NULL, fts_irq_handler,
+	ret = request_threaded_irq(ts_data->irq, fts_irq_primary, fts_irq_handler,
 			pdata->irq_gpio_flags,
 			FTS_DRIVER_NAME, ts_data);
 
@@ -1806,6 +1841,94 @@ out:
 	mutex_unlock(&ts_data->device_lock);
 }
 
+/*
+ * Some wakes from gesture mode release the shared panel reset while the IC is
+ * still booting ("TP Not Ready"). The IRQ is falling-edge triggered: when the
+ * one report the IC raised in that window cannot be read, the IC can keep INT
+ * low and no further edge arrives, so touch stays dead until the next resume.
+ * Read a report the IC still holds and log what the IC looked like, so the
+ * next outage shows whether INT was stuck or the IC stayed in gesture mode.
+ *
+ * The IRQ stays enabled: disabling it could drop the edge of the first real
+ * touch (msm_gpio_irq_disable() masks the line in hardware, and
+ * msm_gpio_irq_enable() clears a latched status). read_lock serializes with
+ * the IRQ thread instead, which may be in fts_fw_recovery(); irq_events and
+ * irq_consumed make sure each edge's report is read once, by one of the two.
+ *
+ * Register 0xD0 is only read: in ROM boot mode the same address holds the boot
+ * state (0x01 on this chip, see fts_fw_recovery()), which looks like "gesture
+ * enabled". Writing it is left until a device log confirms the gesture case.
+ */
+static void fts_resume_check_work(struct work_struct *work)
+{
+	struct fts_ts_data *ts = container_of(to_delayed_work(work),
+			struct fts_ts_data, resume_check_work);
+	int gpio = ts->pdata->irq_gpio;
+	int int1, int2 = -1, int_after = -1, read_ret = 0;
+	int id_ret, gesture_ret, rec_ret = 0;
+	unsigned int rec_cnt;
+	bool read_done = false, recovered = false, edge_pending;
+	u8 id = 0xFF, gesture = 0xFF;
+
+	if (!gpio_is_valid(gpio))
+		return;
+
+	mutex_lock(&ts->device_lock);
+	if (ts->suspended || ts->irq_disabled)
+		goto out_unlock;
+
+	mutex_lock(&ts->read_lock);
+	if (ts->fw_loading) {
+		mutex_unlock(&ts->read_lock);
+		goto out_unlock;
+	}
+
+	/* IC state before any report is read (a report can start a recovery). */
+	id_ret = fts_read_reg(FTS_REG_CHIP_ID, &id);
+	gesture_ret = fts_read_reg(FTS_REG_GESTURE_EN, &gesture);
+
+	int1 = gpio_get_value_cansleep(gpio);
+	if (!int1) {
+		/* A short report pulse is not a stuck line: sample twice. */
+		usleep_range(2000, 2100);
+		int2 = gpio_get_value_cansleep(gpio);
+	}
+	/*
+	 * An unhandled edge means a report the IRQ thread will read as soon as
+	 * we release read_lock: leave it to the thread. INT low without such an
+	 * edge cannot produce another falling edge, so only then read here, and
+	 * mark the edges up to now handled so the thread does not read again.
+	 */
+	edge_pending = atomic_read(&ts->irq_events) != ts->irq_consumed;
+	if (!int1 && !int2 && !edge_pending) {
+		ts->irq_consumed = atomic_read(&ts->irq_events);
+		rec_cnt = ts->fw_recovery_cnt;
+		read_ret = fts_irq_read_report();
+		read_done = true;
+		int_after = gpio_get_value_cansleep(gpio);
+		recovered = ts->fw_recovery_cnt != rec_cnt;
+		rec_ret = ts->fw_recovery_ret;
+	}
+	mutex_unlock(&ts->read_lock);
+
+	if (ts->resume_not_ready_reads || read_done || int1 == 0 || id_ret < 0 ||
+	    gesture_ret < 0 || gesture != DISABLE)
+		FTS_INFO("resume check: not_ready_reads=%u int=%d,%d edge_pending=%d id=0x%02x(%d) gesture_en=0x%02x(%d)",
+			 ts->resume_not_ready_reads, int1, int2, edge_pending,
+			 id, id_ret, gesture, gesture_ret);
+	if (read_done) {
+		if (recovered)
+			FTS_ERROR("INT held low after resume: read pending report ret=%d, int after=%d, fw recovery ret=%d",
+				  read_ret, int_after, rec_ret);
+		else
+			FTS_ERROR("INT held low after resume: read pending report ret=%d, int after=%d",
+				  read_ret, int_after);
+	}
+
+out_unlock:
+	mutex_unlock(&ts->device_lock);
+}
+
 static void fts_print_info(struct fts_ts_data *ts)
 {
 	ts->print_info_cnt_open++;
@@ -1920,10 +2043,12 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	}
 	INIT_DELAYED_WORK(&ts_data->resume_work, fts_resume_work);
 	INIT_DELAYED_WORK(&ts_data->print_info_work, fts_print_info_work);
+	INIT_DELAYED_WORK(&ts_data->resume_check_work, fts_resume_check_work);
 
 	mutex_init(&ts_data->report_mutex);
 	mutex_init(&ts_data->bus_lock);
 	mutex_init(&ts_data->device_lock);
+	mutex_init(&ts_data->read_lock);
 	mutex_init(&ts_data->display_lock);
 	mutex_init(&ts_data->irq_lock);
 
@@ -2060,6 +2185,7 @@ err_cmd_init:
 	fts_release_gesture_panel(ts_data);
 	mutex_unlock(&ts_data->device_lock);
 	cancel_delayed_work_sync(&ts_data->print_info_work);
+	cancel_delayed_work_sync(&ts_data->resume_check_work);
 	fts_irq_disable();
 	free_irq(ts_data->irq, ts_data);
 err_irq_req:
@@ -2090,6 +2216,7 @@ err_bus_init:
 	mutex_destroy(&ts_data->bus_lock);
 	mutex_destroy(&ts_data->display_lock);
 	mutex_destroy(&ts_data->device_lock);
+	mutex_destroy(&ts_data->read_lock);
 	mutex_destroy(&ts_data->irq_lock);
 err_parse_dt:
 	FTS_FUNC_EXIT();
@@ -2107,6 +2234,7 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 	mutex_unlock(&ts_data->device_lock);
 	disable_irq(ts_data->irq);
 	cancel_delayed_work_sync(&ts_data->print_info_work);
+	cancel_delayed_work_sync(&ts_data->resume_check_work);
 
 #if IS_ENABLED(CONFIG_VBUS_NOTIFIER)
 	if (ts_data->pdata->enable_vbus_notifier)
@@ -2162,6 +2290,7 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 	mutex_destroy(&ts_data->bus_lock);
 	mutex_destroy(&ts_data->display_lock);
 	mutex_destroy(&ts_data->device_lock);
+	mutex_destroy(&ts_data->read_lock);
 	mutex_destroy(&ts_data->irq_lock);
 
 	FTS_FUNC_EXIT();
@@ -2242,6 +2371,7 @@ int fts_ts_suspend(struct fts_ts_data *ts_data)
 	ts_data->suspended = true;
 
 	cancel_delayed_work(&ts_data->print_info_work);
+	cancel_delayed_work(&ts_data->resume_check_work);
 	fts_print_info(ts_data);
 
 	FTS_FUNC_EXIT();
@@ -2279,7 +2409,8 @@ static int fts_ts_resume(struct fts_ts_data *ts_data)
 			return ret;
 	}
 
-	ret = fts_wait_tp_to_valid();
+	/* Count locally: a recovery in the IRQ thread may wait for the IC meanwhile. */
+	ret = fts_wait_tp_to_valid_count(&ts_data->resume_not_ready_reads);
 	if (ret)
 		return ret;
 	fts_ex_mode_recovery(ts_data);
@@ -2303,6 +2434,8 @@ static int fts_ts_resume(struct fts_ts_data *ts_data)
 	ts_data->print_info_cnt_open = 0;
 	ts_data->print_info_cnt_release = 0;
 	schedule_work(&ts_data->print_info_work.work);
+	schedule_delayed_work(&ts_data->resume_check_work,
+			      msecs_to_jiffies(FTS_RESUME_CHECK_MS));
 
 	time_diff_ms = ktime_ms_delta(ktime_get(), start_time);
 	FTS_INFO("Exit(%d). spent %lldms", __LINE__, time_diff_ms);

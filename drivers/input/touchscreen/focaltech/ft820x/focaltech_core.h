@@ -220,6 +220,18 @@ struct fts_ts_data {
 	struct delayed_work prc_work;
 	struct delayed_work resume_work;
 	unsigned int resume_attempts;
+	/* Post-resume check of INT and IC state (fts_resume_check_work). */
+	struct delayed_work resume_check_work;
+	/* Serializes reading a report (IRQ thread) with the post-resume check. */
+	struct mutex read_lock;
+	/* Edges seen by the primary handler, and those handled so far (read_lock). */
+	atomic_t irq_events;
+	int irq_consumed;
+	/* Failed chip ID reads while waiting for the IC in the last resume. */
+	unsigned int resume_not_ready_reads;
+	/* Firmware recoveries started from a report, and the last result. */
+	unsigned int fw_recovery_cnt;
+	int fw_recovery_ret;
 	bool gesture_suspended;
 	struct ftxxxx_proc proc;
 	struct fts_fw_ver ic_fw_ver;
