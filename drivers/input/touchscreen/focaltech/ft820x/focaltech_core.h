@@ -224,6 +224,8 @@ struct fts_ts_data {
 	struct delayed_work resume_check_work;
 	/* Serializes reading a report (IRQ thread) with the post-resume check. */
 	struct mutex read_lock;
+	/* Last report SPI transfer failed (protected by read_lock). */
+	bool report_io_failed;
 	/* Edges seen by the primary handler, and those handled so far (read_lock). */
 	atomic_t irq_events;
 	int irq_consumed;

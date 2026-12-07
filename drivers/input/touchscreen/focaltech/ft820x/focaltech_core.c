@@ -784,6 +784,7 @@ static int fts_read_touchdata(struct fts_ts_data *data)
 	buf[0] = 0x01;
 
 	ret = fts_read(buf, 1, buf + 1, data->pnt_buf_size - 1);
+	data->report_io_failed = ret < 0;
 
 	if (ret < 0) {
 		FTS_ERROR("touch data read failed, ret:%d", ret);
@@ -981,7 +982,7 @@ static void fts_wakeup_source_unregister(struct fts_ts_data *ts_data)
 }
 #endif
 
-/* Count every edge, so a report the post-resume check read is not read twice. */
+/* Count delivered IRQs so the worker can defer to an outstanding IRQ thread. */
 static irqreturn_t fts_irq_primary(int irq, void *data)
 {
 	struct fts_ts_data *ts = data;
@@ -1015,7 +1016,7 @@ static irqreturn_t fts_irq_handler(int irq, void *data)
 #endif
 
 	mutex_lock(&ts->read_lock);
-	/* The post-resume check may already have read the report of this edge. */
+	/* Coalesced IRQ wakes use the latest report. */
 	events = atomic_read(&ts->irq_events);
 	if (events != ts->irq_consumed) {
 		ts->irq_consumed = events;
@@ -1846,14 +1847,10 @@ out:
  * still booting ("TP Not Ready"). The IRQ is falling-edge triggered: when the
  * one report the IC raised in that window cannot be read, the IC can keep INT
  * low and no further edge arrives, so touch stays dead until the next resume.
- * Read a report the IC still holds and log what the IC looked like, so the
- * next outage shows whether INT was stuck or the IC stayed in gesture mode.
- *
- * The IRQ stays enabled: disabling it could drop the edge of the first real
- * touch (msm_gpio_irq_disable() masks the line in hardware, and
- * msm_gpio_irq_enable() clears a latched status). read_lock serializes with
- * the IRQ thread instead, which may be in fts_fw_recovery(); irq_events and
- * irq_consumed make sure each edge's report is read once, by one of the two.
+ * Retry only a failed report transfer in this resume cycle. A successful SPI
+ * transfer clears the evidence, even when the frame fails semantic validation.
+ * Defer to the IRQ path if an IRQ is pending in hardware or software, active,
+ * or the controller cannot tell. The worker never acknowledges an IRQ.
  *
  * Register 0xD0 is only read: in ROM boot mode the same address holds the boot
  * state (0x01 on this chip, see fts_fw_recovery()), which looks like "gesture
@@ -1868,6 +1865,8 @@ static void fts_resume_check_work(struct work_struct *work)
 	int id_ret, gesture_ret, rec_ret = 0;
 	unsigned int rec_cnt;
 	bool read_done = false, recovered = false, edge_pending;
+	bool pending = false, active = false, io_failed;
+	int irq_state_ret = 0;
 	u8 id = 0xFF, gesture = 0xFF;
 
 	if (!gpio_is_valid(gpio))
@@ -1893,15 +1892,17 @@ static void fts_resume_check_work(struct work_struct *work)
 		usleep_range(2000, 2100);
 		int2 = gpio_get_value_cansleep(gpio);
 	}
-	/*
-	 * An unhandled edge means a report the IRQ thread will read as soon as
-	 * we release read_lock: leave it to the thread. INT low without such an
-	 * edge cannot produce another falling edge, so only then read here, and
-	 * mark the edges up to now handled so the thread does not read again.
-	 */
+	/* An asserted GPIO can precede delivery to the primary handler. */
 	edge_pending = atomic_read(&ts->irq_events) != ts->irq_consumed;
-	if (!int1 && !int2 && !edge_pending) {
-		ts->irq_consumed = atomic_read(&ts->irq_events);
+	io_failed = ts->report_io_failed;
+	if (!int1 && !int2 && io_failed && !edge_pending) {
+		irq_state_ret = irq_get_irqchip_state(ts->irq, IRQCHIP_STATE_PENDING, &pending);
+		if (!irq_state_ret && !pending)
+			irq_state_ret = irq_get_irqchip_state(ts->irq, IRQCHIP_STATE_ACTIVE, &active);
+		edge_pending = pending || active ||
+			atomic_read(&ts->irq_events) != ts->irq_consumed;
+	}
+	if (!int1 && !int2 && io_failed && !irq_state_ret && !edge_pending) {
 		rec_cnt = ts->fw_recovery_cnt;
 		read_ret = fts_irq_read_report();
 		read_done = true;
@@ -1913,15 +1914,15 @@ static void fts_resume_check_work(struct work_struct *work)
 
 	if (ts->resume_not_ready_reads || read_done || int1 == 0 || id_ret < 0 ||
 	    gesture_ret < 0 || gesture != DISABLE)
-		FTS_INFO("resume check: not_ready_reads=%u int=%d,%d edge_pending=%d id=0x%02x(%d) gesture_en=0x%02x(%d)",
+		FTS_INFO("resume check: not_ready_reads=%u int=%d,%d edge_pending=%d id=0x%02x(%d) gesture_en=0x%02x(%d) io_failed=%d irq_state_ret=%d",
 			 ts->resume_not_ready_reads, int1, int2, edge_pending,
-			 id, id_ret, gesture, gesture_ret);
+			 id, id_ret, gesture, gesture_ret, io_failed, irq_state_ret);
 	if (read_done) {
 		if (recovered)
-			FTS_ERROR("INT held low after resume: read pending report ret=%d, int after=%d, fw recovery ret=%d",
+			FTS_ERROR("resume retry after SPI error: report ret=%d, int after=%d, fw recovery ret=%d",
 				  read_ret, int_after, rec_ret);
 		else
-			FTS_ERROR("INT held low after resume: read pending report ret=%d, int after=%d",
+			FTS_ERROR("resume retry after SPI error: report ret=%d, int after=%d",
 				  read_ret, int_after);
 	}
 
@@ -2387,6 +2388,13 @@ static int fts_ts_resume(struct fts_ts_data *ts_data)
 
 	lockdep_assert_held(&ts_data->device_lock);
 	FTS_FUNC_ENTER();
+
+	/* Discard errors from before this wake, retaining evidence across retries. */
+	if (ts_data->resume_attempts == 1) {
+		mutex_lock(&ts_data->read_lock);
+		ts_data->report_io_failed = false;
+		mutex_unlock(&ts_data->read_lock);
+	}
 
 	fts_release_all_finger();
 
