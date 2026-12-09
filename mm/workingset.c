@@ -294,7 +294,12 @@ void lru_gen_refault(struct page *page, void *shadow)
 	 * 2. For pages accessed multiple times through file descriptors,
 	 *    they would have been protected by sort_page().
 	 */
-	if (lru_gen_in_fault() || refs >= BIT(LRU_REFS_WIDTH) - 1) {
+	if (!READ_ONCE(lru_gen_pagecache_fix)) {
+		if (lru_gen_in_fault() || refs == BIT(LRU_REFS_WIDTH)) {
+			SetPageWorkingset(page);
+			mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
+		}
+	} else if (lru_gen_in_fault() || refs >= BIT(LRU_REFS_WIDTH) - 1) {
 		set_mask_bits(&page->flags, 0, LRU_REFS_MASK | BIT(PG_workingset));
 		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
 	}
