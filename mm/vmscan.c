@@ -4317,9 +4317,6 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc, unsigned 
 /* to protect the working set of the last N jiffies */
 static unsigned long lru_gen_min_ttl __read_mostly;
 
-/* see the comment on lru_gen_pagecache_fix in include/linux/mm_inline.h */
-bool lru_gen_pagecache_fix __read_mostly;
-
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg;
@@ -4553,8 +4550,7 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 	}
 
 	/* protected */
-	if (tier > tier_idx ||
-	    (READ_ONCE(lru_gen_pagecache_fix) && refs == BIT(LRU_REFS_WIDTH))) {
+	if (tier > tier_idx || refs == BIT(LRU_REFS_WIDTH)) {
 		int hist = lru_hist_from_seq(lrugen->min_seq[type]);
 
 		gen = page_inc_gen(lruvec, page, false);
@@ -5183,28 +5179,6 @@ static struct kobj_attribute lru_gen_min_ttl_attr = __ATTR(
 	min_ttl_ms, 0644, show_min_ttl, store_min_ttl
 );
 
-static ssize_t show_pagecache_fix(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
-{
-	return sprintf(buf, "%d\n", READ_ONCE(lru_gen_pagecache_fix));
-}
-
-static ssize_t store_pagecache_fix(struct kobject *kobj, struct kobj_attribute *attr,
-				   const char *buf, size_t len)
-{
-	bool val;
-
-	if (kstrtobool(buf, &val))
-		return -EINVAL;
-
-	WRITE_ONCE(lru_gen_pagecache_fix, val);
-
-	return len;
-}
-
-static struct kobj_attribute lru_gen_pagecache_fix_attr = __ATTR(
-	pagecache_fix, 0644, show_pagecache_fix, store_pagecache_fix
-);
-
 static ssize_t show_enabled(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	unsigned int caps = 0;
@@ -5256,7 +5230,6 @@ static struct kobj_attribute lru_gen_enabled_attr = __ATTR(
 static struct attribute *lru_gen_attrs[] = {
 	&lru_gen_min_ttl_attr.attr,
 	&lru_gen_enabled_attr.attr,
-	&lru_gen_pagecache_fix_attr.attr,
 	NULL
 };
 

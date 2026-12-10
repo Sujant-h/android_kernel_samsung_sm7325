@@ -121,13 +121,6 @@ static inline bool lru_gen_enabled(void)
 }
 #endif
 
-/*
- * Temporary A/B switch for "mm/mglru: fix underprotected page cache":
- * /sys/kernel/mm/lru_gen/pagecache_fix, 0 = previous behaviour (default),
- * 1 = upstream fix. Revert this change to keep the fix permanently.
- */
-extern bool lru_gen_pagecache_fix;
-
 static inline bool lru_gen_in_fault(void)
 {
 	return current->in_lru_fault;
@@ -258,10 +251,8 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 	else if ((type == LRU_GEN_ANON && !PageSwapCache(page)) ||
 		 (PageReclaim(page) &&
 		  (PageDirty(page) || PageWriteback(page))))
-		seq = READ_ONCE(lru_gen_pagecache_fix) ? lrugen->max_seq - 1 :
-			lrugen->min_seq[type] + 1;
-	else if (!READ_ONCE(lru_gen_pagecache_fix) || reclaiming ||
-		 lrugen->min_seq[type] + MIN_NR_GENS >= lrugen->max_seq)
+		seq = lrugen->max_seq - 1;
+	else if (reclaiming || lrugen->min_seq[type] + MIN_NR_GENS >= lrugen->max_seq)
 		seq = lrugen->min_seq[type];
 	else
 		seq = lrugen->min_seq[type] + 1;
